@@ -62,6 +62,12 @@ class RecordingWaha(WahaGateway):
     async def set_typing(self, session_id, to, typing=True):
         return None
 
+    async def mark_seen(self, session_id, to, message_ids):
+        return None
+
+    async def react(self, session_id, chat_id, message_id, emoji):
+        return None
+
 
 def waha_payload(msg_id: str, body: str, *, phone: str = LEAD, from_me: bool = False) -> dict:
     payload = {
@@ -590,4 +596,71 @@ def test_webhooks_listing_and_gateway_test_send(make_settings):
             json={"tenant_id": "loboads", "provider": "astracalls", "phone": LEAD, "text": "x"},
         )
         assert missing.status_code == 400 and "AstraCalls" in missing.json()["detail"]
+
+
+def test_sandbox_turn_and_human_handoff_make_zero_crm_http_calls(make_settings):
+    """Garante que com Sandbox ativo (ex.: comando /lobo + pedido de atendente humano + resume_ai),
+    NENHUMA requisição HTTP é disparada para o CRM real (GHL ou Chatwoot).
+    """
+    crm_http_calls: list[httpx.Request] = []
+
+    def crm_spy_handler(request: httpx.Request) -> httpx.Response:
+        crm_http_calls.append(request)
+        return httpx.Response(500, json={"error": "CRM real jamais deveria ser chamado em Sandbox"})
+
+    settings = make_settings(
+        ghl_vizzu_api_token="pit-real-secret",
+        ghl_vizzu_location_id="loc-real-vizzu",
+        chatwoot_base_url="https://chat.example.com",
+        chatwoot_api_token="cw-real-secret",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        gw = RecordingWaha()
+
+        async def _fast_send(message):
+            return await gw.send_message(message)
+
+        gw.send_with_human_presence = _fast_send  # type: ignore[method-assign]
+        app.state.gateways[Provider.WAHA] = gw
+
+        # Injeta um conector GHL com spy HTTP no cache para provar que nem mesmo instanciado é chamado
+        from src.crm.ghl import GHLConnector
+
+        spy_client = httpx.AsyncClient(transport=httpx.MockTransport(crm_spy_handler))
+        app.state.crm_cache["vizzu"] = GHLConnector(
+            "pit-real-secret",
+            "loc-real-vizzu",
+            client=spy_client,
+        )
+
+        # 1. Inicia sessão de teste via /lobo já pedindo atendente humano (aciona trigger_human_handoff)
+        r = client.post(
+            "/webhook/vizzu/waha",
+            json=waha_payload("sb_h1", "/lobo Quero falar com um atendente humano agora", phone=STRANGER),
+        )
+        assert r.status_code == 200
+        assert r.json()["accepted"] == 1 and r.json()["sandbox_session_started"] is True
+        batch = run(client, app.state.buffer.flush_now, "vizzu", "default", STRANGER)
+        assert batch is not None and batch.is_sandbox is True
+        run(client, app.state.agent.handle_batch, batch)
+
+        # O testador recebe a resposta cordial de transferência e a IA pausa no Redis...
+        assert len(gw.sent) >= 1
+        assert run(client, app.state.pause_registry.is_paused, "vizzu", STRANGER) is True
+
+        # ...mas ZERO chamadas HTTP foram feitas para o GHL/Chatwoot!
+        assert crm_http_calls == []
+
+        # 2. Mesmo se o contato tivesse crm_contact_id preenchido, reativar IA / resetar em Sandbox não chama o CRM
+        lead_obj, msgs = run(client, app.state.conversation_store.load, "vizzu", STRANGER)
+        assert lead_obj.is_sandbox is True
+        lead_obj.crm_contact_id = "D80ag2BiYJdYGVDh4bw2"
+        run(client, app.state.conversation_store.save, lead_obj, msgs)
+
+        res_resume = client.post(f"/api/admin/conversations/vizzu/{STRANGER}/resume")
+        assert res_resume.status_code == 200
+        assert res_resume.json()["crm_synced"] is False
+        assert crm_http_calls == []
+
 

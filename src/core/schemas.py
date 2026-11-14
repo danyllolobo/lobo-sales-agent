@@ -153,8 +153,24 @@ class LeadStatus(StrEnum):
     QUALIFIED = "qualified"
     VISIT_SCHEDULED = "visit_scheduled"
     HUMAN_HANDOFF = "human_handoff"
+    CLOSED_NOT_FIT = "closed_not_fit"
+    CLOSED_LOST = "closed_lost"
+    CLOSED_WON = "closed_won"
     WON = "won"
     LOST = "lost"
+
+
+TERMINAL_LEAD_STATUSES: frozenset[LeadStatus] = frozenset(
+    {
+        LeadStatus.CLOSED_NOT_FIT,
+        LeadStatus.CLOSED_LOST,
+        LeadStatus.CLOSED_WON,
+        LeadStatus.HUMAN_HANDOFF,
+        LeadStatus.VISIT_SCHEDULED,
+        LeadStatus.WON,
+        LeadStatus.LOST,
+    }
+)
 
 
 class Segment(StrEnum):
@@ -334,6 +350,78 @@ class GeoLocation(BaseModel):
     address: str | None = None
 
 
+_AD_CLIENT_MSG_SPLIT_RE = re.compile(r"\*?mensagem do cliente\*?\s*:\s*\*?\s*", re.IGNORECASE)
+_SANDBOX_PREFIX_RE = re.compile(r"^\s*(/(?:lobo-sales-agent|lobo|parar|reset))\b\s*", re.IGNORECASE)
+_AD_TITLE_LINE_RE = re.compile(
+    r"(?:t[íi]tulo do an[úu]ncio|an[úu]ncio|campanha)\s*[:\-–]\s*([^\n\r]+)",
+    re.IGNORECASE,
+)
+_AD_BODY_LINE_RE = re.compile(
+    r"(?:corpo do an[úu]ncio|texto do an[úu]ncio|descri[çc][ãa]o do an[úu]ncio)\s*[:\-–]\s*([^\n\r]+)",
+    re.IGNORECASE,
+)
+
+
+def normalize_ad_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Padroniza metadados de anúncios (CTWA / Meta Ads) em chaves canônicas sem perder campos originais."""
+    if not raw or not isinstance(raw, dict):
+        return {}
+    meta: dict[str, Any] = dict(raw)
+    ad_id = raw.get("ad_id") or raw.get("sourceId") or raw.get("source_id") or raw.get("adId")
+    ad_title = raw.get("ad_title") or raw.get("title") or raw.get("headline")
+    ad_body = raw.get("ad_body") or raw.get("body") or raw.get("description")
+    ad_url = raw.get("ad_url") or raw.get("sourceUrl") or raw.get("source_url") or raw.get("mediaUrl")
+    ctwa_clid = raw.get("ctwa_clid") or raw.get("ctwaClid")
+    if ad_id:
+        meta["ad_id"] = str(ad_id)
+        meta.setdefault("sourceId", str(ad_id))
+    if ad_title:
+        meta["ad_title"] = str(ad_title)
+    if ad_body:
+        meta["ad_body"] = str(ad_body)
+    if ad_url:
+        meta["ad_url"] = str(ad_url)
+    if ctwa_clid:
+        meta["ctwa_clid"] = str(ctwa_clid)
+        meta.setdefault("ctwaClid", str(ctwa_clid))
+    return meta
+
+
+def split_ad_metadata_from_text(text: str | None) -> tuple[str | None, dict[str, Any]]:
+    """Separa cabeçalhos de anúncio concatenados por integrações legadas do texto real digitado pelo cliente.
+
+    Garante que `message.text` contenha EXCLUSIVAMENTE o que o cliente digitou e que o texto do criativo
+    fique isolado em `ad_metadata`.
+    """
+    if not text:
+        return text, {}
+    parts = _AD_CLIENT_MSG_SPLIT_RE.split(text, maxsplit=1)
+    if len(parts) == 2 and parts[1].strip():
+        ad_header = parts[0].strip()
+        customer_text = parts[1].strip()
+        m_cmd = _SANDBOX_PREFIX_RE.match(ad_header)
+        if m_cmd:
+            cmd_token = m_cmd.group(1).strip()
+            ad_header = ad_header[m_cmd.end() :].strip()
+            if not customer_text.lower().startswith(cmd_token.lower()):
+                customer_text = f"{cmd_token} {customer_text}".strip()
+        meta: dict[str, Any] = {"source_type": "ad"}
+        m_title = _AD_TITLE_LINE_RE.search(ad_header)
+        m_body = _AD_BODY_LINE_RE.search(ad_header)
+        if m_title:
+            meta["ad_title"] = m_title.group(1).strip()
+        else:
+            first_line = next((ln.strip() for ln in ad_header.splitlines() if ln.strip()), "")
+            if first_line:
+                meta["ad_title"] = first_line[:200]
+        if m_body:
+            meta["ad_body"] = m_body.group(1).strip()
+        elif ad_header:
+            meta["ad_body"] = ad_header[:500]
+        return customer_text, normalize_ad_metadata(meta)
+    return text, {}
+
+
 class IncomingMessage(_PhoneMaskedModel):
     """Mensagem recebida, neutra em relação ao provedor de WhatsApp."""
 
@@ -357,12 +445,49 @@ class IncomingMessage(_PhoneMaskedModel):
     transcription: str | None = None
     quoted_message_id: str | None = None
     quoted_text: str | None = None
-    # Origem "Click to WhatsApp" (anúncio Meta Ads): ctwaClid, sourceId, sourceUrl...
+    # Metadados isolados de anúncio ("Click to WhatsApp" / Meta Ads): ad_id, ad_title, ad_body, ad_url, ctwa_clid...
+    ad_metadata: dict[str, Any] = Field(default_factory=dict)
     ad_referral: dict[str, Any] | None = None
 
     from_me: bool = False
+    is_sandbox: bool = False
     timestamp: datetime = Field(default_factory=utcnow)
     raw_payload: dict[str, Any] = Field(default_factory=dict, repr=False, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _isolate_ad_metadata_before(cls, values: Any) -> Any:
+        if not isinstance(values, dict):
+            return values
+        data = dict(values)
+        raw_text = data.get("text")
+        clean_text, extracted_ad = split_ad_metadata_from_text(raw_text if isinstance(raw_text, str) else None)
+        if clean_text != raw_text:
+            data["text"] = clean_text
+
+        merged_ad: dict[str, Any] = {}
+        if extracted_ad:
+            merged_ad.update(extracted_ad)
+        if isinstance(data.get("ad_referral"), dict):
+            merged_ad.update(data["ad_referral"])
+        if isinstance(data.get("ad_metadata"), dict):
+            merged_ad.update(data["ad_metadata"])
+
+        norm_ad = normalize_ad_metadata(merged_ad)
+        data["ad_metadata"] = norm_ad
+        if norm_ad and data.get("ad_referral") is None:
+            data["ad_referral"] = dict(norm_ad)
+
+        # Impede que o título/corpo do anúncio seja injetado como quoted_text de conversa
+        q_text = data.get("quoted_text")
+        if isinstance(q_text, str) and norm_ad:
+            ad_texts = {
+                str(norm_ad.get("ad_title") or "").strip(),
+                str(norm_ad.get("ad_body") or "").strip(),
+            } - {""}
+            if q_text.strip() in ad_texts or any(a in q_text for a in ad_texts if len(a) > 10):
+                data["quoted_text"] = None
+        return data
 
     @field_validator("contact_phone")
     @classmethod
@@ -578,6 +703,10 @@ class MessageBatch(_PhoneMaskedModel):
         return any(m.needs_transcription for m in self.messages)
 
     @property
+    def is_sandbox(self) -> bool:
+        return any(m.is_sandbox for m in self.messages)
+
+    @property
     def wait_seconds(self) -> float:
         return round((self.flushed_at - self.first_received_at).total_seconds(), 3)
 
@@ -607,6 +736,7 @@ class LeadProfile(_PhoneMaskedModel):
     status: LeadStatus = LeadStatus.NEW
     tags: list[str] = Field(default_factory=list)
     human_active: bool = False
+    is_sandbox: bool = False
 
     source: str | None = None  # ex.: "meta_ads", "organico"
     crm_contact_id: str | None = None
@@ -1025,6 +1155,33 @@ _SUSPICIOUS_NAME_TOKENS: frozenset[str] = frozenset(
         "valeu",
         "beleza",
         "show",
+        "entendi",
+        "compreendi",
+        "certo",
+        "perfeito",
+        "otimo",
+        "legal",
+        "bacana",
+        "ok",
+        "blz",
+        "ta",
+        "moro",
+        "fica",
+        "estou",
+        "to",
+        "qual",
+        "quais",
+        "como",
+        "onde",
+        "quando",
+        "porque",
+        "por",
+        "favor",
+        "frete",
+        "entrega",
+        "bairro",
+        "cidade",
+        "cotacao",
         "belem",
         "ananindeua",
         "marambaia",
@@ -1126,6 +1283,7 @@ SUPPORTED_LLM_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash",
     "gemini-2.5-pro",
     "gemini-3-pro",
+    "gemini-4-hydrogen",
     "gemini-4-argon",
     "gpt-4o",
     "gpt-4o-mini",

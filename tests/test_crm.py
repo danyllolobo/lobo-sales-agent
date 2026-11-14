@@ -10,7 +10,7 @@ import pytest
 from src.config import Settings
 from src.core.exceptions import ConfigurationError, CRMError
 from src.core.schemas import LeadProfile, StandardTag
-from src.crm import ChatwootConnector, GHLConnector, create_crm
+from src.crm import ChatwootConnector, GHLConnector, br_phone_e164_variants, create_crm, format_e164
 from src.tools.tenant_data import TenantData
 
 PHONE = "5591988887777"
@@ -279,3 +279,89 @@ def test_create_crm_missing_credentials():
 
 def test_standard_tag_value():
     assert StandardTag.HUMAN_HANDOFF.value == "atendimento_humano"
+
+
+def test_br_phone_e164_variants_and_format_e164():
+    assert format_e164("559182054450@c.us") == "+559182054450"
+    canonical, variants = br_phone_e164_variants("559182054450")
+    assert canonical == "+5591982054450"
+    assert variants == ["+5591982054450", "+559182054450"]
+
+    canonical_13, variants_13 = br_phone_e164_variants("+55 (91) 98205-4450")
+    assert canonical_13 == "+5591982054450"
+    assert variants_13 == ["+5591982054450", "+559182054450"]
+
+
+async def test_ghl_deduplicates_12_digit_waha_phone_against_13_digit_existing_contact():
+    """Ao receber 559182054450 (12 dígitos) quando o GHL já possui +5591982054450 (13 dígitos),
+    o GHLConnector localiza via GET /contacts/search/duplicate e atualiza via PUT /contacts/{id}
+    sem criar contato duplicado (POST /contacts/upsert == 0).
+    """
+
+    class _DupServer(FakeServer):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/contacts/search/duplicate":
+                self.calls.append(request)
+                assert request.url.params.get("locationId") == "loc-123"
+                number = request.url.params.get("number")
+                assert number and number.startswith("+")
+                if number == "+5591982054450":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "contact": {
+                                "id": "D80ag2BiYJdYGVDh4bw2",
+                                "firstName": "",
+                                "name": "",
+                                "phone": "+5591982054450",
+                            }
+                        },
+                    )
+                return httpx.Response(200, json={"contact": None})
+            return super().__call__(request)
+
+    server = _DupServer(
+        {
+            ("PUT", "/contacts/D80ag2BiYJdYGVDh4bw2"): {
+                "contact": {"id": "D80ag2BiYJdYGVDh4bw2", "phone": "+5591982054450"}
+            },
+            ("POST", "/contacts/D80ag2BiYJdYGVDh4bw2/notes"): {"note": {"id": "n1"}},
+            ("POST", "/contacts/D80ag2BiYJdYGVDh4bw2/tags"): {"tags": ["atendimento_humano"]},
+        }
+    )
+    ld = LeadProfile(tenant_id="vizzu", phone="559182054450", name="Danyllo")
+    connector = ghl(server)
+    await connector.escalate_to_human(ld, "Resumo executivo de teste")
+
+    assert ld.crm_contact_id == "D80ag2BiYJdYGVDh4bw2"
+    assert server.called("GET", "/contacts/search/duplicate") == 1
+    assert server.called("POST", "/contacts/upsert") == 0
+    assert server.bodies("PUT", "/contacts/D80ag2BiYJdYGVDh4bw2") == [
+        {"firstName": "Danyllo", "name": "Danyllo", "phone": "+5591982054450"}
+    ]
+    assert server.bodies("POST", "/contacts/D80ag2BiYJdYGVDh4bw2/tags") == [
+        {"tags": ["atendimento_humano"]}
+    ]
+
+
+async def test_ghl_standardizes_new_12_digit_br_phone_to_13_digit_e164_on_upsert():
+    """Quando o contato não existe no GHL nem com 9 nem com 8 dígitos, padroniza no E.164 de 13 dígitos."""
+    server = FakeServer(
+        {
+            ("GET", "/contacts/search/duplicate"): {"contact": None},
+            ("POST", "/contacts/upsert"): {"new": True, "contact": {"id": "c-new-13"}},
+        }
+    )
+    ld = LeadProfile(tenant_id="vizzu", phone="559182054450", name="Danyllo")
+    cid = await ghl(server).ensure_contact(ld)
+    assert cid == "c-new-13"
+    assert server.called("GET", "/contacts/search/duplicate") == 2
+    assert server.bodies("POST", "/contacts/upsert") == [
+        {
+            "locationId": "loc-123",
+            "phone": "+5591982054450",
+            "source": "Lobo AI Sales Agent",
+            "name": "Danyllo",
+        }
+    ]
+

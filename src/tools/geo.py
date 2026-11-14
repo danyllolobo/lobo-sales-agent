@@ -16,9 +16,11 @@ pergunta a cidade/CEP ao cliente (NUNCA transfere para humano por isso).
 from __future__ import annotations
 
 import asyncio
+import difflib
 import logging
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -89,19 +91,212 @@ def extract_coordinates(text: str) -> tuple[float, float] | None:
     return None
 
 
+_GENERIC_PLACE_WORDS = frozenset({
+    "bairro", "conjunto", "residencial", "condominio", "jardim", "parque", "vila",
+    "rua", "avenida", "travessa", "passagem", "alameda", "estrada", "rodovia",
+    "santa", "santo", "sao", "nossa", "senhora", "dom", "novo", "nova", "bom", "boa",
+    "alto", "alta", "centro", "setor", "quadra", "lote", "bloco", "ilha", "praia",
+    "moro", "fica", "entrega", "entregam", "frete", "para", "aqui", "loja", "casa",
+})
+
+_COLLAPSE_REPEAT_RE = re.compile(r"([a-z])\1+")
+
+
+def _phonetic_token_pt(word: str) -> str:
+    """Normaliza variações ortográficas e fonéticas comuns do português brasileiro em topônimos."""
+    w = word.strip().lower()
+    if len(w) <= 2:
+        return w
+    # Ditongos nasais e plurais frequentemente escritos como soam ("cães" <-> "cans", "ão" <-> "am")
+    w = re.sub(r"caes$", "cans", w)
+    w = re.sub(r"aes$", "ans", w)
+    w = re.sub(r"oes$", "ons", w)
+    w = re.sub(r"aos$", "ans", w)
+    w = re.sub(r"ao$", "am", w)
+    # Consoantes mudas ou equivalentes fonéticos em PT-BR
+    if w.startswith("h") and len(w) > 3:
+        w = w[1:]
+    w = (
+        w.replace("ph", "f")
+        .replace("th", "t")
+        .replace("y", "i")
+        .replace("w", "v")
+        .replace("ch", "x")
+        .replace("sh", "x")
+        .replace("sce", "se")
+        .replace("sci", "si")
+        .replace("xc", "s")
+        .replace("ss", "s")
+        .replace("nb", "mb")
+        .replace("np", "mp")
+        .replace("gue", "ge")
+        .replace("gui", "gi")
+        .replace("que", "ke")
+        .replace("qui", "ki")
+        .replace("ce", "se")
+        .replace("ci", "si")
+        .replace("ca", "ka")
+        .replace("co", "ko")
+        .replace("cu", "ku")
+    )
+    if w.endswith("z"):
+        w = w[:-1] + "s"
+    elif w.endswith("m") and len(w) > 3:
+        w = w[:-1] + "n"
+    elif w.endswith("l") and len(w) >= 4:
+        w = w[:-1] + "u"
+    return _COLLAPSE_REPEAT_RE.sub(r"\1", w)
+
+
+def _phonetic_pt(text: str) -> str:
+    norm = normalize_text(text)
+    if not norm:
+        return ""
+    return " ".join(_phonetic_token_pt(tok) for tok in norm.split() if tok)
+
+
 def resolve_neighborhood(raw_text: str, neighborhoods: dict[str, str] | None) -> tuple[str, str] | None:
     """Procura no texto um bairro do gazetteer do tenant. Retorna `(Bairro, Cidade)`.
 
-    Chaves mais longas primeiro para priorizar nomes compostos ("cidade nova" antes de "nova").
+    Tolerante a erros ortográficos e variações fonéticas do português brasileiro:
+    1. Match exato normalizado (sem acentos/hífens, chaves mais longas primeiro).
+    2. Match fonético PT-BR (ex.: "Val de cans" -> "Val-de-Cães", "Umarisau" -> "Umarizal").
+    3. Match aproximado (fuzzy por janela de tokens) para erros de digitação.
     """
     if not raw_text or not neighborhoods:
         return None
-    norm = f" {normalize_text(raw_text)} "
+    norm_text = normalize_text(raw_text)
+    if not norm_text:
+        return None
+    norm = f" {norm_text} "
     index = {normalize_text(name): (name, city) for name, city in neighborhoods.items() if name and city}
-    for token in sorted(index, key=len, reverse=True):
+    sorted_keys = sorted(index, key=len, reverse=True)
+
+    # 1) Match exato normalizado
+    for token in sorted_keys:
         if token and f" {token} " in norm:
             return index[token]
-    return None
+
+    # 2) Match fonético PT-BR
+    phon_text = f" {_phonetic_pt(norm_text)} "
+    phon_index: dict[str, tuple[str, str]] = {}
+    for token in sorted_keys:
+        p_key = _phonetic_pt(token)
+        if p_key and p_key not in phon_index:
+            phon_index[p_key] = index[token]
+    for p_key in sorted(phon_index, key=len, reverse=True):
+        if len(p_key) >= 4 and f" {p_key} " in phon_text:
+            return phon_index[p_key]
+
+    # 3) Match aproximado (fuzzy por janela de tokens) para erros de digitação
+    text_tokens = norm_text.split()
+    if not text_tokens:
+        return None
+    best_match: tuple[str, str] | None = None
+    best_score = 0.0
+
+    for token in sorted_keys:
+        if len(token) < 5:
+            continue
+        nb_tokens = token.split()
+        k = len(nb_tokens)
+        if k > len(text_tokens):
+            continue
+        # Exige que exista ao menos uma palavra distintiva (não genérica) no bairro
+        distinctive_indices = [
+            idx for idx, t in enumerate(nb_tokens) if t not in _GENERIC_PLACE_WORDS and len(t) >= 4
+        ]
+        if not distinctive_indices:
+            continue
+
+        for i in range(len(text_tokens) - k + 1):
+            win = text_tokens[i : i + k]
+            # Cada palavra distintiva da janela precisa ter inicial compatível e alta similaridade
+            tokens_ok = True
+            for idx in distinctive_indices:
+                w_tok = win[idx]
+                n_tok = nb_tokens[idx]
+                if w_tok in _GENERIC_PLACE_WORDS or len(w_tok) < 3:
+                    tokens_ok = False
+                    break
+                p_w = _phonetic_token_pt(w_tok)
+                p_n = _phonetic_token_pt(n_tok)
+                if w_tok[0] != n_tok[0] and p_w[:1] != p_n[:1]:
+                    tokens_ok = False
+                    break
+                tok_ratio = max(
+                    difflib.SequenceMatcher(None, w_tok, n_tok).ratio(),
+                    difflib.SequenceMatcher(None, p_w, p_n).ratio(),
+                )
+                if tok_ratio < 0.80:
+                    tokens_ok = False
+                    break
+            if not tokens_ok:
+                continue
+
+            win_str = " ".join(win)
+            full_ratio = max(
+                difflib.SequenceMatcher(None, win_str, token).ratio(),
+                difflib.SequenceMatcher(None, _phonetic_pt(win_str), _phonetic_pt(token)).ratio(),
+            )
+            if full_ratio >= 0.84 and full_ratio > best_score:
+                best_score = full_ratio
+                best_match = index[token]
+
+    return best_match
+
+
+def resolve_city_in_text(raw_text: str, known_cities: Iterable[str]) -> str | None:
+    """Localiza cidade no texto com tolerância a acentuação, fonética e pequenos erros de digitação."""
+    if not raw_text:
+        return None
+    norm_text = normalize_text(raw_text)
+    if not norm_text:
+        return None
+    city_map = {normalize_text(c): c for c in known_cities if c and normalize_text(c)}
+    if not city_map:
+        return None
+    sorted_keys = sorted(city_map, key=len, reverse=True)
+    padded = f" {norm_text} "
+
+    # 1) Exato normalizado
+    for key in sorted_keys:
+        if f" {key} " in padded:
+            return city_map[key]
+
+    # 2) Fonético PT-BR (ex.: "Belen" -> "Belém", "Castanhau" -> "Castanhal")
+    phon_padded = f" {_phonetic_pt(norm_text)} "
+    for key in sorted_keys:
+        p_key = _phonetic_pt(key)
+        if len(p_key) >= 4 and f" {p_key} " in phon_padded:
+            return city_map[key]
+
+    # 3) Fuzzy por janela de palavras (ex.: "Ananideua" -> "Ananindeua")
+    text_tokens = norm_text.split()
+    best_city: str | None = None
+    best_score = 0.0
+    for key in sorted_keys:
+        if len(key) < 5:
+            continue
+        c_tokens = key.split()
+        k = len(c_tokens)
+        if k > len(text_tokens):
+            continue
+        for i in range(len(text_tokens) - k + 1):
+            win = text_tokens[i : i + k]
+            if any(w in _GENERIC_PLACE_WORDS or len(w) < 4 for w in win):
+                continue
+            if win[0][0] != c_tokens[0][0] and _phonetic_token_pt(win[0])[:1] != _phonetic_token_pt(c_tokens[0])[:1]:
+                continue
+            win_str = " ".join(win)
+            ratio = max(
+                difflib.SequenceMatcher(None, win_str, key).ratio(),
+                difflib.SequenceMatcher(None, _phonetic_pt(win_str), _phonetic_pt(key)).ratio(),
+            )
+            if ratio >= 0.84 and ratio > best_score:
+                best_score = ratio
+                best_city = city_map[key]
+    return best_city
 
 
 def _uf(state: str | None) -> str | None:
@@ -238,6 +433,25 @@ class OpenGeoLookup:
                             city=city,
                             state=_uf(address.get("state")),
                             neighborhood=_neighborhood_from_address(address),
+                            source="geocoder",
+                        ),
+                    )
+            # Fallback para marcos/locais públicos (ex.: aeroporto, hospital, shopping, praça) que
+            # possuem bairro E cidade explícitos no addressdetails (nunca aplica a ruas/highways).
+            for hit in data or []:
+                category = str(hit.get("category") or "").lower()
+                if category in {"highway", "railway", "waterway", ""}:
+                    continue
+                address = hit.get("address") or {}
+                city = _city_from_address(address)
+                neighborhood = _neighborhood_from_address(address)
+                if city and neighborhood:
+                    return self._remember(
+                        key,
+                        GeoResolution(
+                            city=city,
+                            state=_uf(address.get("state")),
+                            neighborhood=neighborhood,
                             source="geocoder",
                         ),
                     )

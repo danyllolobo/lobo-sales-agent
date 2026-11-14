@@ -420,3 +420,27 @@ async def test_text_turn_keeps_seen_then_typing(store, fake_redis, monkeypatch):
     names = [e[0] for e in gw.events]
     assert names[0] == "seen" and "played" not in names
     assert names.index("seen") < names.index("typing")
+
+
+async def test_phonetic_and_fuzzy_neighborhood_resolution_without_hardcoding(store, fake_redis):
+    """Garante que erros ortográficos/fonéticos como 'Val de cans', 'Umarisau', 'Maranbaia' e 'Pedrera'
+    são compreendidos pela inteligência fonética/fuzzy sem precisar cadastrar cada erro no JSON do tenant.
+    """
+    comp = store.get(TENANT)
+    neighborhoods = comp.delivery.neighborhoods
+    # Confirma que 'Val de cans' NÃO está hardcoded no JSON
+    assert "Val de cans" not in neighborhoods and "Val-de-Cans" not in neighborhoods
+
+    assert resolve_neighborhood("Moro em Val de cans", neighborhoods) == ("Val-de-Cães", "Belém")
+    assert resolve_neighborhood("Entrega no bairro Umarisau?", neighborhoods) == ("Umarizal", "Belém")
+    assert resolve_neighborhood("Fica na Maranbaia", neighborhoods) == ("Marambaia", "Belém")
+    assert resolve_neighborhood("Moro na Pedrera", neighborhoods) == ("Pedreira", "Belém")
+
+    cat = CatalogService(store, geo=None)
+    res = await cat.get_delivery_info(TENANT, "Val de cans")
+    assert res.ok and res.requires_human is False
+    assert res.data["delivers"] is True
+    assert res.data["neighborhood"] == "Val-de-Cães"
+    assert res.data["parent_city"] == "Belém"
+    assert res.data["fee_formatted"] == "Grátis"
+

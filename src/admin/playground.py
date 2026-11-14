@@ -159,6 +159,7 @@ def turn_payload(turn: TurnResult, *, engine: str, batch_size: int) -> dict[str,
     return {
         "status": status,
         "engine": engine,
+        "llm_model": lead.attributes.get("llm_model"),
         "batch_size": batch_size,
         "turn_id": turn.turn_id,
         "latency_ms": round(turn.latency_ms, 1),

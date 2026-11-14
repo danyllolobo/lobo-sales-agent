@@ -50,10 +50,12 @@ from src.buffer.message_queue import MessageBuffer
 from src.config import Settings, get_settings
 from src.core.schemas import (
     LeadProfile,
+    LeadStatus,
     MessageBatch,
     MessageType,
     OutgoingMessage,
     Provider,
+    TERMINAL_LEAD_STATUSES,
     mask_phone,
     normalize_phone,
     split_human_chunks,
@@ -365,6 +367,7 @@ class SalesAgentRunner:
         jev_guard: JEVGuard | None = None,
         settings: Settings | None = None,
         check_crm_human_active: bool = False,
+        sandbox: Any | None = None,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._settings = settings or get_settings()
@@ -378,6 +381,7 @@ class SalesAgentRunner:
         self._gateway_resolver = gateway_resolver or (lambda _p: None)
         self._crm_resolver = crm_resolver or (lambda _t: None)
         self._buffer = buffer
+        self._sandbox = sandbox
         self._clock = clock
 
         effective_llm = llm or create_gemini_chat_model(self._settings)
@@ -389,6 +393,7 @@ class SalesAgentRunner:
             pause_registry=pause_registry,
             crm_resolver=self._crm_resolver,
             llm=effective_llm,
+            settings=self._settings,
             jev_guard=jev_guard,
             check_crm_human_active=check_crm_human_active,
             clock=clock,
@@ -412,6 +417,19 @@ class SalesAgentRunner:
         t0 = time.perf_counter()
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         lead, history = await self._conv_store.load(batch.tenant_id, batch.contact_phone)
+        is_sandbox = bool(
+            batch.is_sandbox
+            or lead.is_sandbox
+            or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
+        )
+        if not is_sandbox and self._sandbox is not None:
+            try:
+                is_sandbox = await self._sandbox.is_sandbox_session(batch.tenant_id, batch.contact_phone)
+            except Exception:  # noqa: BLE001
+                is_sandbox = False
+        if is_sandbox:
+            lead.is_sandbox = True
+            lead.attributes["is_sandbox"] = "true"
         # O lead respondeu: a régua de follow-up recomeça do 1º toque quando ele silenciar de novo
         for fu_key in ("followup_count", "last_followup_at", "last_followup_strategy"):
             lead.attributes.pop(fu_key, None)
@@ -451,6 +469,11 @@ class SalesAgentRunner:
 
             final_state = await self.graph.ainvoke(initial_state)
             updated_lead: LeadProfile = final_state.get("lead", lead)
+            if updated_lead.status in TERMINAL_LEAD_STATUSES:
+                for fu_key in ("followup_count", "last_followup_at", "last_followup_strategy"):
+                    updated_lead.attributes.pop(fu_key, None)
+                if updated_lead.status in (LeadStatus.CLOSED_NOT_FIT, LeadStatus.CLOSED_LOST):
+                    updated_lead.attributes["followup_cancelled"] = "true"
             updated_messages: list[BaseMessage] = final_state.get("messages") or [*history, user_message]
             await self._conv_store.save(updated_lead, updated_messages)
 

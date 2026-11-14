@@ -143,7 +143,7 @@ class AstraCallsGateway(WhatsAppGateway):
             return result.ignore("unsupported_message", event, msg_id)
 
         push_name = (data.get("pushName") or "").strip() or None
-        referral = data.get("referral")
+        ad_metadata = self._extract_ad_metadata(data, raw)
         quoted_id, quoted_text = self._extract_quoted(data, raw)
         try:
             message = IncomingMessage(
@@ -160,7 +160,8 @@ class AstraCallsGateway(WhatsAppGateway):
                 location=location,
                 quoted_message_id=quoted_id,
                 quoted_text=quoted_text,
-                ad_referral=dict(referral) if isinstance(referral, Mapping) else None,
+                ad_metadata=ad_metadata,
+                ad_referral=dict(ad_metadata) if ad_metadata else None,
                 from_me=from_me,
                 timestamp=epoch_to_datetime(data.get("timestamp")) or utcnow(),
                 raw_payload=dict(payload),
@@ -170,6 +171,50 @@ class AstraCallsGateway(WhatsAppGateway):
 
         result.messages.append(message)
         return result
+
+    @staticmethod
+    def _extract_ad_metadata(data: Mapping[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+        """Extrai metadados de anúncios (referral / externalAdReply) sem misturá-los ao texto do cliente."""
+        ctx = (
+            data.get("contextInfo")
+            or raw.get("contextInfo")
+            or dig(raw, "extendedTextMessage", "contextInfo")
+            or {}
+        )
+        ctx = ctx if isinstance(ctx, Mapping) else {}
+        ext_ad = ctx.get("externalAdReply") if isinstance(ctx.get("externalAdReply"), Mapping) else {}
+        referral = data.get("referral") if isinstance(data.get("referral"), Mapping) else {}
+        custom_meta = data.get("ad_metadata") if isinstance(data.get("ad_metadata"), Mapping) else {}
+
+        merged: dict[str, Any] = {}
+        for src in (ext_ad, referral, custom_meta):
+            if not src:
+                continue
+            for k, v in src.items():
+                if v is not None and v != "":
+                    merged[str(k)] = v
+        if not merged:
+            return {}
+
+        ad_id = merged.get("ad_id") or merged.get("sourceId") or merged.get("adId")
+        ad_title = merged.get("ad_title") or merged.get("title") or merged.get("headline")
+        ad_body = merged.get("ad_body") or merged.get("body") or merged.get("description")
+        ad_url = merged.get("ad_url") or merged.get("sourceUrl") or merged.get("mediaUrl")
+        ctwa_clid = merged.get("ctwa_clid") or merged.get("ctwaClid")
+
+        if ad_id:
+            merged["ad_id"] = str(ad_id)
+            merged.setdefault("sourceId", str(ad_id))
+        if ad_title:
+            merged["ad_title"] = str(ad_title)
+        if ad_body:
+            merged["ad_body"] = str(ad_body)
+        if ad_url:
+            merged["ad_url"] = str(ad_url)
+        if ctwa_clid:
+            merged["ctwa_clid"] = str(ctwa_clid)
+            merged.setdefault("ctwaClid", str(ctwa_clid))
+        return merged
 
     @staticmethod
     def _extract_quoted(data: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[str | None, str | None]:

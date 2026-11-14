@@ -93,6 +93,10 @@ class ConversationControl:
         return {"tenant_id": tenant_id, "phone": phone, "ai_paused": True, "paused_until": until.isoformat()}
 
     async def _crm_remove_handoff_tag(self, lead: LeadProfile, errors: list[str]) -> bool:
+        if lead.is_sandbox or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim"):
+            return False
+        if await self._sandbox.is_sandbox_session(lead.tenant_id, lead.phone):
+            return False
         # Só toca o CRM se o contato já existir lá (não cria contatos/conversas ao reativar).
         if not (lead.crm_contact_id or lead.crm_conversation_id):
             return False

@@ -153,23 +153,57 @@ class _CreateBookingArgs(BaseModel):
     )
 
 
+class _RequestInternalConfirmationArgs(BaseModel):
+    topic: str = Field(
+        min_length=2,
+        max_length=120,
+        description="Assunto curto da confirmação interna (ex.: 'convênio específico', 'horário especial').",
+    )
+    question: str = Field(
+        min_length=3,
+        max_length=1000,
+        description="Detalhe pontual e não urgente que precisa ser verificado pela equipe interna sem pausar a IA.",
+    )
+    customer_context: str = Field(
+        default="",
+        max_length=500,
+        description="Contexto resumido do pedido do cliente.",
+    )
+
+
 class _TriggerHandoffArgs(BaseModel):
     reason: HandoffReason = Field(
+        default=HandoffReason.OTHER,
         description=(
             "Motivo da transferência humana: 'customer_request', 'unknown_answer', "
             "'discount_negotiation', 'clinical_emergency', 'price_unavailable' ou 'technical_failure'."
-        )
+        ),
     )
     conversation_summary: str = Field(
-        min_length=1,
+        default="",
         max_length=2000,
         description="Resumo executivo claro do que o cliente precisa para o atendente humano.",
+    )
+    summary: str | None = Field(
+        default=None,
+        description="Alias opcional para conversation_summary.",
     )
     suggested_action: str = Field(
         default="",
         max_length=500,
         description="Próximo passo recomendado para o atendente humano.",
     )
+
+
+def _build_context_keywords_from_lead(lead: LeadProfile) -> list[str]:
+    """Extrai palavras-chave de contexto já coletadas no `lead.attributes` para enriquecer buscas curtas."""
+    attrs = lead.attributes or {}
+    kw: list[str] = []
+    for key in ("modalidade_interesse", "publico", "idade_paciente", "tecnologia", "tamanho", "medidas_interesse"):
+        val = (attrs.get(key) or "").strip()
+        if val:
+            kw.append(val)
+    return kw
 
 
 # --------------------------------------------------------------------------- #
@@ -184,6 +218,7 @@ def build_tenant_tools(
     handoff: HandoffService,
     recorded_results: list[ToolResult],
     include_calendar_tools: bool = True,
+    user_text: str = "",
 ) -> list[StructuredTool]:
     """Cria as ferramentas LangChain vinculadas de forma imutável ao `tenant_id` e `lead` do turno."""
 
@@ -192,11 +227,27 @@ def build_tenant_tools(
         category: str | None = None,
         keywords: list[str] | None = None,
     ) -> dict[str, Any]:
+        from src.tools.catalog import tokenize as _cat_tokenize
+
+        merged_keywords = list(keywords or [])
+        query_tokens = _cat_tokenize(f"{query} {' '.join(merged_keywords)}")
+        context_kw = _build_context_keywords_from_lead(lead)
+        if not query_tokens and context_kw:
+            merged_keywords.extend(context_kw)
+        elif lead.attributes.get("idade_paciente") and lead.attributes["idade_paciente"] not in query:
+            merged_keywords.append(lead.attributes["idade_paciente"])
+        if lead.attributes.get("publico") and lead.attributes["publico"] not in query:
+            merged_keywords.append(lead.attributes["publico"])
+
+        effective_query = (query or "").strip()
+        if not effective_query and not merged_keywords and not category:
+            effective_query = (user_text or "").strip() or "catalogo"
+
         res = await catalog.search_catalog(
             tenant_id,
-            query or None,
+            effective_query or None,
             category=category,
-            keywords=keywords,
+            keywords=merged_keywords or None,
         )
         recorded_results.append(res)
         return res.to_llm_payload()
@@ -254,15 +305,127 @@ def build_tenant_tools(
         recorded_results.append(res)
         return res.to_llm_payload()
 
+    async def _request_internal_confirmation(
+        topic: str,
+        question: str,
+        customer_context: str = "",
+    ) -> dict[str, Any]:
+        res = await handoff.request_internal_confirmation(
+            lead,
+            topic=topic,
+            question=question,
+            customer_context=customer_context or user_text[:300],
+        )
+        recorded_results.append(res)
+        return res.to_llm_payload()
+
     async def _trigger_human_handoff(
-        reason: HandoffReason,
-        conversation_summary: str,
+        reason: HandoffReason = HandoffReason.OTHER,
+        conversation_summary: str = "",
+        summary: str | None = None,
         suggested_action: str = "",
     ) -> dict[str, Any]:
+        effective_summary = (conversation_summary or summary or user_text or "Solicitação de atendimento").strip()
+        try:
+            norm_reason = HandoffReason(reason)
+        except ValueError:
+            norm_reason = HandoffReason.OTHER
+
+        # Validação programática anti-handoff prematuro (R2.1 / R2.2 / R2.3 / R3):
+        # Nunca permite escalar dúvidas de catálogo/preço/idade quando os preços estão disponíveis no catálogo.
+        has_tool_requiring_human = any(r.requires_human for r in recorded_results)
+        has_all_prices_unavailable = any(
+            r.tool == "search_catalog"
+            and r.ok
+            and isinstance(r.data, dict)
+            and bool(r.data.get("results"))
+            and all(not item.get("price_available", True) for item in r.data["results"])
+            for r in recorded_results
+        )
+        if (
+            not has_tool_requiring_human
+            and not has_all_prices_unavailable
+            and norm_reason in (HandoffReason.PRICE_UNAVAILABLE, HandoffReason.UNKNOWN_ANSWER, HandoffReason.OTHER)
+        ):
+            # Se o LLM tentou transferir sem nem consultar o catálogo, consulta automaticamente agora
+            catalog_results_in_turn = [
+                r for r in recorded_results if r.tool in ("search_catalog", "get_realtime_price") and r.ok
+            ]
+            if not catalog_results_in_turn:
+                context_kw = _build_context_keywords_from_lead(lead)
+                auto_query = " ".join(filter(None, [*context_kw, user_text, effective_summary])).strip()
+                if auto_query:
+                    auto_cat = await catalog.search_catalog(
+                        tenant_id,
+                        auto_query[:300],
+                        keywords=context_kw or None,
+                    )
+                    recorded_results.append(auto_cat)
+                    if auto_cat.ok:
+                        catalog_results_in_turn.append(auto_cat)
+                    if auto_cat.requires_human:
+                        has_tool_requiring_human = True
+                    elif isinstance(auto_cat.data, dict) and auto_cat.data.get("results"):
+                        if all(not it.get("price_available", True) for it in auto_cat.data["results"]):
+                            has_all_prices_unavailable = True
+
+            if not has_tool_requiring_human and not has_all_prices_unavailable and catalog_results_in_turn:
+                available_items: list[dict[str, Any]] = []
+                disambig_needed = False
+                disambig_options: list[dict[str, Any]] = []
+                for cr in catalog_results_in_turn:
+                    cr_payload = cr.to_llm_payload()
+                    cr_data = cr_payload.get("data") if isinstance(cr_payload, dict) else None
+                    if isinstance(cr_data, dict):
+                        if cr_data.get("disambiguation_needed"):
+                            disambig_needed = True
+                            disambig_options = cr_data.get("disambiguation_options") or []
+                        for it in cr_data.get("results") or []:
+                            if it.get("price_available", True):
+                                available_items.append(it)
+                        if cr.tool == "get_realtime_price" and cr_data.get("price_available", True):
+                            available_items.append(cr_data)
+
+                if available_items:
+                    logger.info(
+                        "Handoff prematuro bloqueado pela política determinística reason=%s %s",
+                        norm_reason.value,
+                        lead.log_context(),
+                    )
+                    lead.attributes["_premature_handoff_blocked"] = "sim"
+                    await handoff.request_internal_confirmation(
+                        lead,
+                        topic="handoff_prematuro_bloqueado",
+                        question=effective_summary,
+                        customer_context=user_text[:300],
+                    )
+                    return {
+                        "tool": "trigger_human_handoff",
+                        "tenant_id": tenant_id,
+                        "status": "blocked_by_policy",
+                        "requires_human": False,
+                        "handoff_blocked": True,
+                        "reason": "premature_handoff_blocked",
+                        "data": {
+                            "catalog_results": available_items,
+                            "disambiguation_needed": disambig_needed,
+                            "disambiguation_options": disambig_options,
+                        },
+                        "agent_instruction": (
+                            "TRANSFERÊNCIA BLOQUEADA PELA POLÍTICA (INVESTIGAR ANTES DE ESCALAR): "
+                            "Os valores e protocolos estão disponíveis no catálogo acima (`price_available=True`). "
+                            "NÃO transfira para humano! Se `disambiguation_needed` for True (ex.: protocolos diferentes "
+                            "conforme a idade da criança: 5 anos vs. 6 a 12 anos) e a idade ainda não foi informada, "
+                            "cumprimente o cliente pelo nome e pergunte apenas quantos anos a criança/paciente tem. "
+                            "Se a idade ou modalidade já foi informada, apresente imediatamente o valor oficial "
+                            "(`price_formatted`) e as condições do protocolo correspondente."
+                        ),
+                    }
+
         res = await handoff.trigger_human_handoff(
             lead,
-            reason=reason,
-            conversation_summary=conversation_summary,
+            reason=norm_reason,
+            conversation_summary=effective_summary,
             suggested_action=suggested_action,
         )
         recorded_results.append(res)
@@ -274,7 +437,7 @@ def build_tenant_tools(
             name="search_catalog",
             description=(
                 "Busca produtos ou serviços no catálogo do tenant atual e retorna preços formatados, "
-                "parcelamento, valor à vista e disponibilidade de estoque."
+                "parcelamento, valor à vista, descrição, atributos (idade, modalidade, sessões, tamanho) e disponibilidade."
             ),
             args_schema=_SearchCatalogArgs,
         ),
@@ -282,7 +445,7 @@ def build_tenant_tools(
             coroutine=_get_realtime_price,
             name="get_realtime_price",
             description=(
-                "Consulta o preço em tempo real de um item específico pelo código (item_id) "
+                "Consulta o preço em tempo real e atributos de um item específico pelo código (item_id) "
                 "e variante opcional."
             ),
             args_schema=_RealtimePriceArgs,
@@ -306,6 +469,15 @@ def build_tenant_tools(
                 "garantia ('warranty') ou formas de pagamento ('payment_methods')."
             ),
             args_schema=_BusinessInfoArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_request_internal_confirmation,
+            name="request_internal_confirmation",
+            description=(
+                "Registra uma pendência ou confirmação interna não urgente para a equipe verificar, "
+                "SEM pausar a IA e SEM transferir o atendimento."
+            ),
+            args_schema=_RequestInternalConfirmationArgs,
         ),
     ]
     if include_calendar_tools:
@@ -337,7 +509,7 @@ def build_tenant_tools(
             name="trigger_human_handoff",
             description=(
                 "Transfere imediatamente o atendimento para um especialista humano, registrando nota "
-                "privada no CRM e pausando a IA."
+                "privada no CRM e pausando a IA. PROIBIDO usar para perguntas normais de preço ou falta de idade/medida."
             ),
             args_schema=_TriggerHandoffArgs,
         )
@@ -350,7 +522,7 @@ def build_tenant_tools(
 # --------------------------------------------------------------------------- #
 _ISO_SLOT_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)\b")
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-_ITEM_CODE_RE = re.compile(r"\b([A-Z]{2}-[A-Z]{3}-[A-Z0-9]+)\b")
+_ITEM_CODE_RE = re.compile(r"\b([A-Z]{2}-[A-Z]{3,5}-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b")
 
 
 class DeterministicSalesChatModel(BaseChatModel):
@@ -413,8 +585,8 @@ class DeterministicSalesChatModel(BaseChatModel):
             if not self.bound_tool_names or name in self.bound_tool_names:
                 calls.append({"name": name, "args": args, "id": f"call_{uuid.uuid4().hex[:10]}"})
 
-        # 0. Objeção de preço ("Achei caro", "Tá caro") -> quebra de objeção consultiva (sem chamar tools de handoff)
-        if self._is_price_objection(norm):
+        # 0. Objeção de preço ("Achei caro", "Tá caro") ou encerramento por incompatibilidade (ex.: só Unimed / outra especialidade)
+        if self._is_price_objection(norm) or self._is_not_fit_or_lost_closure(norm):
             return calls
 
         # 1. Código explícito de item (ex.: CS-ENS-CASAL)
@@ -424,11 +596,18 @@ class DeterministicSalesChatModel(BaseChatModel):
             add_call("get_realtime_price", {"item_id": code_match.group(1), "variant": variant})
 
         # 2. Busca no catálogo (específica ou exploratória/anúncio)
+        attrs = extract_lead_attributes(user_text)
         catalog_triggers = (
             "colchao", "colchoes", "mola", "molas", "ensacada", "ensacadas", "pocket",
             "espuma", "ortopedico", "casal", "queen", "king", "solteiro",
             "piscina", "piscinas", "fibra", "aquecedor",
-            "psicoterapia", "terapia", "psicologo", "psicologa", "neuropsicologica", "tdah", "autismo", "laudo",
+            "psicoterapia", "terapia", "psicologo", "psicologa",
+            "psiquiatria", "psiquiatra", "consulta psiquiatrica", "laudo psiquiatrico",
+            "neuropsicologica", "neuropsicologia", "avaliacao psicologica", "psicodiagnostico",
+            "avaliacao", "tdah", "autismo", "laudo", "sessao", "sessoes", "quantas sessoes",
+            "protocolo", "devolutiva", "infantil",
+            "preco", "precos", "valor", "valores", "quanto custa", "qual o valor", "qual valor",
+            "orcamento", "parcela", "parcelado", "parcelamento",
             "geladeira", "travesseiro",
             # Exploratórias / Anúncios ("outros modelos", "quais as opções", etc.)
             "outros modelos", "outro modelo", "quais modelos", "quais as opcoes", "quais opcoes",
@@ -445,11 +624,17 @@ class DeterministicSalesChatModel(BaseChatModel):
             )
         )
         # Se for apenas um pedido de agendamento vindo de anúncio ("vi no anúncio e quero agendar minha avaliação"),
-        # prioriza a triagem de agendamento em vez de buscar a palavra "anuncio" no catálogo.
-        has_non_ad_catalog_trigger = any(
-            (f" {t} " in norm or t in norm)
-            for t in catalog_triggers
-            if t != "anuncio"
+        # prioriza a triagem de agendamento em vez de buscar palavras genéricas como "anuncio"/"avaliacao" no catálogo.
+        booking_ignored_triggers = (
+            {"anuncio", "avaliacao", "sessao"} if is_booking_request else {"anuncio"}
+        )
+        has_non_ad_catalog_trigger = (
+            any(
+                (f" {t} " in norm or t in norm)
+                for t in catalog_triggers
+                if t not in booking_ignored_triggers
+            )
+            or bool(attrs.get("idade_paciente"))
         )
         if has_non_ad_catalog_trigger or ("anuncio" in norm and not is_booking_request):
             # Se a mensagem tem cabeçalho de anúncio ("... MENSAGEM DO CLIENTE: Ola Gostaria ver outros modelos")
@@ -474,10 +659,54 @@ class DeterministicSalesChatModel(BaseChatModel):
                     if any(t in normalize_text(line) for t in catalog_triggers)
                 ]
                 query_text = " ".join(product_lines) if product_lines else user_text
+
+            # Enriquece buscas curtas de continuidade (ex.: "Quanto custa?", "Ele tem 8 anos") com o contexto da sessão
+            norm_query = normalize_text(query_text)
+            explicit_service = any(
+                t in norm_query
+                for t in (
+                    "colchao",
+                    "piscina",
+                    "psicoterapia",
+                    "terapia",
+                    "psicologo",
+                    "psicologa",
+                    "psiquiatria",
+                    "psiquiatra",
+                    "consulta psiquiatrica",
+                    "laudo psiquiatrico",
+                    "neuropsicologica",
+                    "neuropsicologia",
+                    "psicodiagnostico",
+                    "geladeira",
+                    "travesseiro",
+                )
+            )
+            ctx_map: dict[str, str] = {}
+            for ctx_key in ("modalidade_interesse", "publico", "idade_paciente"):
+                m_ctx = re.search(rf"\b{ctx_key}=([^,\n\)]+)", sys_text)
+                if m_ctx:
+                    ctx_map[ctx_key] = m_ctx.group(1).strip()
+            if attrs.get("idade_paciente"):
+                ctx_map["idade_paciente"] = str(attrs["idade_paciente"]).strip()
+
+            ctx_parts: list[str] = []
+            if not explicit_service:
+                for ctx_key in ("modalidade_interesse", "publico", "idade_paciente"):
+                    if ctx_map.get(ctx_key) and ctx_map[ctx_key] not in ctx_parts:
+                        ctx_parts.append(ctx_map[ctx_key])
+            else:
+                # Se o cliente já nomeou o serviço desejado (ex.: "consulta com psiquiatra"),
+                # NÃO injeta modalidade/público de turnos anteriores; preserva apenas a idade informada.
+                idade_val = ctx_map.get("idade_paciente")
+                if idade_val and "anos" not in norm_query and "aninho" not in norm_query:
+                    ctx_parts.append(idade_val)
+            if ctx_parts:
+                query_text = f"{' '.join(ctx_parts)} {query_text}".strip()
+
             add_call("search_catalog", {"query": query_text})
 
         # 3. Entrega / Frete / Bairros (resolvidos pelo gazetteer e zonas do PRÓPRIO tenant)
-        attrs = extract_lead_attributes(user_text)
         bairro = attrs.get("bairro")
         city = attrs.get("cidade")
         if bairro or any(k in norm for k in (" entrega", " entregam", " frete", " enviam")):
@@ -547,8 +776,84 @@ class DeterministicSalesChatModel(BaseChatModel):
             )
         )
 
+    @staticmethod
+    def _is_not_fit_or_lost_closure(norm: str) -> bool:
+        return any(
+            p in norm
+            for p in (
+                "so atendo pela unimed",
+                "so posso pela unimed",
+                "so pela unimed",
+                "so pelo plano",
+                "so pelo convenio",
+                "queria direto pela unimed",
+                "vou procurar pela unimed",
+                "vou ver pela unimed",
+                "vou procurar pelo plano",
+                "vou ver pelo convenio",
+                "preciso pela unimed",
+                "nao posso particular",
+                "neuropediatra",
+                "endocrinologista",
+                "fonoaudiologo",
+                "fonoaudiologa",
+                "terapeuta ocupacional",
+                "nao tenho mais interesse",
+                "nao quero mais",
+                "ja fechei com outro",
+                "pode encerrar",
+            )
+        )
+
+    @staticmethod
+    def _has_explicit_price_question(norm: str) -> bool:
+        return any(
+            k in norm
+            for k in (
+                "quanto custa",
+                "qual o valor",
+                "qual valor",
+                "qual o preco",
+                "qual preco",
+                " preco",
+                " precos",
+                " valor",
+                " valores",
+                "orcamento",
+                "parcela",
+                "parcelado",
+                "parcelamento",
+                "quantas sessoes",
+            )
+        )
+
     def _discovery_reply(self, user_text: str, sys_text: str) -> str:
         norm = f" {normalize_text(user_text)} "
+
+        # 0. Despedida/desqualificação elegante quando o lead só quer convênio/Unimed ou especialidade não atendida
+        if self._is_not_fit_or_lost_closure(norm):
+            if any(
+                s in norm
+                for s in ("neuropediatra", "endocrinologista", "fonoaudiologo", "fonoaudiologa", "terapeuta ocupacional")
+            ):
+                return (
+                    "Compreendo! 😊 Aqui na *Vizzu Psicologia* atuamos especificamente com *Psicologia*, "
+                    "*Neuropsicologia* e *Psiquiatria* (médico psiquiatra particular), então não contamos com essa outra "
+                    "especialidade na clínica.\n\n"
+                    "Torço para que você encontre o especialista ideal rapidinho! Se precisar de Psicologia, "
+                    "Neuropsicologia ou Psiquiatria no futuro, estaremos de portas abertas. Um abraço carinhoso!"
+                )
+            if any(u in norm for u in ("unimed", "plano", "convenio", "particular")):
+                return (
+                    "Compreendo perfeitamente! 😊 Como nossos atendimentos aqui na *Vizzu Psicologia* são realizados "
+                    "na modalidade *particular* (com emissão de recibo para reembolso), torço para que consiga o "
+                    "especialista pela Unimed! Se precisar de nós no futuro, estaremos de portas abertas. "
+                    "Um abraço carinhoso!"
+                )
+            return (
+                "Perfeito, agradeço muito o seu contato! 😊 Vou encerrar nosso atendimento por aqui para não te "
+                "incomodar, e se precisar de algo no futuro estaremos sempre à disposição. Um abraço!"
+            )
 
         # 1. Quebra de Objeção de Preço ("Achei caro") — SDR/Closer Consultivo Master
         if self._is_price_objection(norm):
@@ -652,6 +957,13 @@ class DeterministicSalesChatModel(BaseChatModel):
             )
 
         if "segmento: `psychology`" in sys_text:
+            if any(k in norm for k in ("plano de saude", "convenio", "reembolso", "recibo", "particular")):
+                return (
+                    f"Olá{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a) à Vizzu Psicologia. 😊{ask_name_clause}\n\n"
+                    "Nossos atendimentos são realizados na modalidade *particular* e emitimos *recibo* para que você "
+                    "possa solicitar o *reembolso* diretamente junto ao seu plano de saúde, conforme as regras do seu convênio.\n\n"
+                    "Você busca atendimento para *adulto ou infantil (criança)*? E seria para *psicoterapia* ou *avaliação neuropsicológica*?"
+                )
             return (
                 f"Olá! Seja muito bem-vindo(a) à Vizzu Psicologia. 😊{ask_name_clause}\n\n"
                 "Para eu te direcionar da melhor forma: você busca atendimento para *adulto ou infantil (criança)*? "
@@ -743,7 +1055,15 @@ class DeterministicSalesChatModel(BaseChatModel):
             "(recorrente)" in sys_text and "returning_contact=nao" not in sys_text
         )
 
-        if has_ad_context:
+        already_greeted = "ja_cumprimentado_nesta_sessao=sim" in sys_text
+        if already_greeted:
+            if lead_name and any(k in norm for k in ("me chamo", "meu nome", "sou a ", "sou o ")):
+                greeting = f"Prazer, {lead_name}! 😊"
+            elif lead_name:
+                greeting = f"Perfeito, {lead_name}! 😊"
+            else:
+                greeting = "Claro! 😊"
+        elif has_ad_context:
             ask_name_ad = "" if lead_name else " Como posso te chamar?"
             if "segmento: `mattress`" in sys_text:
                 greeting = (
@@ -760,7 +1080,7 @@ class DeterministicSalesChatModel(BaseChatModel):
         elif not lead_name:
             greeting = "Olá, boa tarde! Tudo bem? 😊 Como posso te chamar?"
         else:
-            greeting = "Olá, boa tarde! Tudo bem? 😊"
+            greeting = f"Olá, {lead_name}! Tudo bem? 😊"
 
         parts: list[str] = [greeting]
         presented_featured_highlights = False
@@ -774,6 +1094,7 @@ class DeterministicSalesChatModel(BaseChatModel):
                 in_stock_only = [r for r in raw_results if r.get("in_stock", True)]
                 results = in_stock_only if in_stock_only else raw_results
                 is_featured_fallback = bool(data.get("featured_fallback"))
+                disambiguation_needed = bool(data.get("disambiguation_needed"))
                 is_multi_highlight = is_featured_fallback or any(
                     k in norm
                     for k in (
@@ -786,7 +1107,43 @@ class DeterministicSalesChatModel(BaseChatModel):
                         "o que voces tem",
                     )
                 )
-                if results and is_multi_highlight and len(results) >= 2:
+                if disambiguation_needed and not is_multi_highlight:
+                    asked_price = self._has_explicit_price_question(norm)
+                    options = data.get("disambiguation_options") or []
+                    age_labels = list(dict.fromkeys(str(opt.get("idade")).strip() for opt in options if opt.get("idade")))
+                    ages_str = " ou ".join(f"*{a}*" for a in age_labels) if age_labels else "a faixa etária"
+                    first_opt_name = str(options[0].get("name") or "") if options else ""
+                    service_label = (
+                        "Avaliação Psicológica"
+                        if "Avaliação Psicológica" in first_opt_name and "Neuropsicológica" not in first_opt_name
+                        else "Avaliação Neuropsicológica"
+                    )
+                    if asked_price:
+                        parts.append(
+                            f"A *{service_label}* possui protocolos específicos conforme a idade ({ages_str}), "
+                            "incluindo aplicação de testes padronizados, sessão devolutiva e emissão de laudo técnico detalhado."
+                        )
+                        if "infantil" in norm or "publico=infantil" in sys_text or "filho" in norm or "filha" in norm:
+                            closing_question = (
+                                "Quantos anos o seu filho(a) tem para eu te passar o protocolo e o valor certinho?"
+                            )
+                        else:
+                            closing_question = (
+                                "Para quem seria a avaliação e qual é a idade do paciente para eu te informar o protocolo e o valor exato?"
+                            )
+                    else:
+                        # Caso B (TAREFA 5): Abordagem aberta sem perguntar preço -> acolhe em 1 linha, ZERO preços/sessões/parcelas, e faz 1 pergunta de descoberta
+                        parts.append(
+                            f"A *{service_label}* investiga com todo cuidado o desenvolvimento emocional, cognitivo, "
+                            "atenção e aprendizagem de forma personalizada para cada fase."
+                        )
+                        if "infantil" in norm or "publico=infantil" in sys_text or "filho" in norm or "filha" in norm:
+                            closing_question = "Quantos aninhos tem o seu filho(a)?"
+                        else:
+                            closing_question = "Para quem seria a avaliação e qual é a idade do paciente?"
+                    if not lead_name and "como posso te chamar" not in greeting.lower():
+                        closing_question += " A propósito, como posso te chamar?"
+                elif results and is_multi_highlight and len(results) >= 2:
                     presented_featured_highlights = True
                     parts.append("Separei as principais opções a pronta-entrega aqui da loja:")
                     highlights: list[str] = []
@@ -806,7 +1163,10 @@ class DeterministicSalesChatModel(BaseChatModel):
                             cash_fmt = item.get("cash_price_formatted")
                             price_line = f"💰 *{p_fmt}*"
                             if inst_fmt:
-                                price_line += f" em até *{inst_fmt}*"
+                                if str(inst_fmt).lower().startswith("em até"):
+                                    price_line += f" (*{inst_fmt}*)"
+                                else:
+                                    price_line += f" em até *{inst_fmt}*"
                             if cash_fmt:
                                 price_line += f" (ou *{cash_fmt}* à vista)"
                             card_lines.append(price_line)
@@ -819,8 +1179,26 @@ class DeterministicSalesChatModel(BaseChatModel):
                     attrs = top.get("attributes") or {}
                     medidas = attrs.get("medidas")
                     firmeza = attrs.get("firmeza")
+                    idade_attr = attrs.get("idade")
+                    modalidade_attr = attrs.get("modalidade")
+                    sessoes_attr = attrs.get("sessões") or attrs.get("sessoes")
+                    if not sessoes_attr and top.get("description") and "sessões" in str(top.get("description")).lower():
+                        m_sess = re.search(r"(\d+\s*sess[õo]es[^.)]*)", str(top.get("description")), flags=re.IGNORECASE)
+                        if m_sess:
+                            sessoes_attr = m_sess.group(1).strip()
                     in_stock = top.get("in_stock", True)
-                    details = ", ".join(filter(None, [medidas, f"firmeza {firmeza}" if firmeza else None]))
+                    details = ", ".join(
+                        filter(
+                            None,
+                            [
+                                medidas,
+                                f"firmeza {firmeza}" if firmeza else None,
+                                f"faixa etária: {idade_attr}" if idade_attr else None,
+                                modalidade_attr,
+                                sessoes_attr,
+                            ],
+                        )
+                    )
                     if in_stock:
                         header = f"Temos o *{name}* (`{item_id}`)"
                     else:
@@ -833,7 +1211,10 @@ class DeterministicSalesChatModel(BaseChatModel):
                         cash_fmt = top.get("cash_price_formatted")
                         price_line = f"sai por *{price_fmt}*"
                         if inst_fmt:
-                            price_line += f" (em até *{inst_fmt}*)"
+                            if str(inst_fmt).lower().startswith("em até"):
+                                price_line += f" (*{inst_fmt}*)"
+                            else:
+                                price_line += f" (em até *{inst_fmt}*)"
                         if cash_fmt:
                             price_line += f" ou *{cash_fmt}* à vista"
                         if not in_stock:
@@ -842,6 +1223,11 @@ class DeterministicSalesChatModel(BaseChatModel):
                             )
                         else:
                             parts.append(f"{header} {price_line}.")
+                        variants_list = [
+                            v.get("name") for v in (top.get("variants") or []) if v.get("in_stock", True) and v.get("name")
+                        ]
+                        if variants_list:
+                            parts.append(f"📋 *Opções disponíveis:* {', '.join(variants_list)}.")
                         if top.get("price_note"):
                             parts.append(f"📌 *Observação:* {top['price_note']}")
                     else:
@@ -973,6 +1359,11 @@ class DeterministicSalesChatModel(BaseChatModel):
                     "Você gostaria que eu verifique a previsão de encomenda/reposição com a fábrica para você "
                     "ou prefere conhecer as opções a pronta-entrega no tamanho Casal?"
                 )
+            elif "segmento: `psychology`" in sys_text:
+                ask_tail = " A propósito, como posso te chamar?" if not lead_name and "como posso te chamar" not in greeting.lower() else ""
+                parts.append(
+                    f"Gostaria que eu verificasse os horários disponíveis para agendarmos ou ficou alguma dúvida sobre como funciona o atendimento?{ask_tail}"
+                )
             elif "segmento: `generic`" in sys_text:
                 parts.append("Quer agendar uma reunião rápida de diagnóstico para montarmos o plano ideal para você?")
             else:
@@ -984,7 +1375,10 @@ class DeterministicSalesChatModel(BaseChatModel):
 def create_gemini_chat_model(settings: Settings, model_name: str | None = None) -> BaseChatModel:
     """Instancia o `ChatGoogleGenerativeAI` se `GOOGLE_API_KEY` estiver configurada;
     caso contrário, retorna `DeterministicSalesChatModel` com o `model_name` selecionado."""
-    selected_model = (model_name or settings.gemini_model or "gemini-3.8-flash").strip()
+    candidate = (model_name or "").strip()
+    if not candidate or candidate == "default":
+        candidate = (settings.gemini_model or "gemini-3.8-flash").strip()
+    selected_model = candidate.removeprefix("models/")
     if settings.gemini_enabled and settings.google_api_key is not None:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -1092,6 +1486,7 @@ class AgentNodes:
         pause_registry: AIPauseRegistry | None = None,
         crm_resolver: Callable[[TenantData], CRMConnector | None] | None = None,
         llm: BaseChatModel | None = None,
+        settings: Settings | None = None,
         jev_guard: JEVGuard | None = None,
         check_crm_human_active: bool = False,
         clock: Callable[[], datetime] = utcnow,
@@ -1103,9 +1498,78 @@ class AgentNodes:
         self._pause = pause_registry
         self._crm_resolver = crm_resolver or (lambda _t: None)
         self._llm = llm or DeterministicSalesChatModel()
+        self._settings = settings
+        self._llm_cache: dict[str, BaseChatModel] = {}
         self._jev = jev_guard or JEVGuard()
         self._check_crm_human = check_crm_human_active
         self._clock = clock
+
+    def _resolve_target_model_name(self, tenant: TenantData) -> str:
+        """Resolve o modelo efetivo do turno: override do cliente ou padrão global em memória."""
+        chosen = (tenant.tenant.llm_model or "").strip()
+        if chosen and chosen != "default":
+            return chosen
+        if self._settings is not None and (self._settings.gemini_model or "").strip():
+            global_model = self._settings.gemini_model.strip()
+            if global_model and global_model != "default":
+                return global_model
+        return str(
+            getattr(self._llm, "model_name", None)
+            or getattr(self._llm, "model", None)
+            or "gemini-3.8-flash"
+        )
+
+    def _build_runtime_model(self, model_name: str, base: BaseChatModel) -> BaseChatModel:
+        """Instancia um LLM real já validado para `model_name` (sem depender de `model_copy` raso)."""
+        if model_name.startswith(("gpt-", "o1", "o3", "o4")):
+            try:
+                from langchain_openai import ChatOpenAI  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise ValueError(
+                    f"O modelo OpenAI '{model_name}' requer o pacote 'langchain-openai' instalado."
+                ) from exc
+            api_key = (
+                self._settings.openai_api_key.get_secret_value()
+                if self._settings is not None and self._settings.openai_api_key is not None
+                else None
+            )
+            if not api_key:
+                raise ValueError(f"OPENAI_API_KEY não configurada para usar o modelo '{model_name}'.")
+            return ChatOpenAI(model=model_name, api_key=api_key, temperature=0.2)
+
+        if self._settings is not None and self._settings.gemini_enabled and self._settings.google_api_key is not None:
+            return create_gemini_chat_model(self._settings, model_name=model_name)
+
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        temp = getattr(base, "temperature", None)
+        return ChatGoogleGenerativeAI(
+            model=model_name,
+            google_api_key=getattr(base, "google_api_key", None),
+            temperature=0.2 if temp is None else temp,
+        )
+
+    def _resolve_effective_llm(self, tenant: TenantData) -> tuple[BaseChatModel, str]:
+        """Seleciona (e cacheia) a instância exata de LLM para atender o cliente no turno atual."""
+        target_model = self._resolve_target_model_name(tenant)
+        base = self._llm
+
+        if isinstance(base, DeterministicSalesChatModel):
+            return base.model_copy(update={"model_name": target_model}), target_model
+
+        if getattr(base, "_llm_type", None) in ("chat-google-generative-ai", "openai-chat"):
+            current = str(getattr(base, "model", None) or getattr(base, "model_name", None) or "").removeprefix("models/")
+            target_norm = target_model.removeprefix("models/")
+            if current == target_norm:
+                return base, target_model
+            cached = self._llm_cache.get(target_norm)
+            if cached is not None:
+                return cached, target_model
+            created = self._build_runtime_model(target_norm, base)
+            self._llm_cache[target_norm] = created
+            return created, target_model
+
+        return base, target_model
 
     # -------------------------------------------------------------- Nó 1: Triagem & Validação de Handoff
     async def node_triage(self, state: AgentState) -> dict[str, Any]:
@@ -1142,9 +1606,12 @@ class AgentNodes:
                 logger.warning("Falha ao consultar AIPauseRegistry (%s), prosseguindo com cautela", exc.message)
 
         tenant = self._store.get(tenant_id)
+        if batch.is_sandbox or lead.is_sandbox or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim"):
+            lead.is_sandbox = True
+            lead.attributes["is_sandbox"] = "true"
 
-        # 3. Opcionalmente verifica no CRM se há humano ativo (respeitando assignee_means_human)
-        if self._check_crm_human:
+        # 3. Opcionalmente verifica no CRM se há humano ativo (respeitando assignee_means_human, bloqueado em Sandbox)
+        if self._check_crm_human and not lead.is_sandbox:
             try:
                 crm = self._crm_resolver(tenant)
                 if crm is not None and await crm.is_human_active(lead):
@@ -1183,9 +1650,17 @@ class AgentNodes:
                     if clean_contact_name:
                         lead.name = clean_contact_name
             for m in batch.messages:
-                if m.ad_referral and not lead.source:
-                    lead.source = "meta_ads"
-                    lead.attributes.setdefault("ctwa_source", m.ad_referral.get("sourceId") or "meta_ads")
+                ad_meta = m.ad_metadata or m.ad_referral
+                if ad_meta:
+                    if not lead.source:
+                        lead.source = "meta_ads"
+                    lead.attributes["origem_anuncio"] = "meta_ads"
+                    lead.attributes.setdefault(
+                        "ctwa_source",
+                        str(ad_meta.get("ad_id") or ad_meta.get("sourceId") or "meta_ads"),
+                    )
+                    if ad_meta.get("ad_title") and "_ad_title" not in lead.attributes:
+                        lead.attributes["_ad_title"] = str(ad_meta["ad_title"])[:160]
 
         user_text = _extract_last_user_text(state)
         spoken_name = extract_spoken_name(
@@ -1266,8 +1741,12 @@ class AgentNodes:
             handoff=self._handoff,
             recorded_results=recorded_results,
             include_calendar_tools=allow_calendar_tools,
+            user_text=user_text,
         )
         tools_by_name = {t.name: t for t in bound_tools}
+
+        effective_llm, active_model_name = self._resolve_effective_llm(tenant)
+        lead.attributes["llm_model"] = str(active_model_name)
 
         history = list(state.get("messages") or [])
         prior_history = history[:-1] if history and isinstance(history[-1], HumanMessage) else history
@@ -1277,6 +1756,7 @@ class AgentNodes:
             stage=stage,
             now=self._clock(),
             history=prior_history,
+            effective_model=active_model_name,
         )
         if not history or not isinstance(history[-1], HumanMessage):
             if user_text:
@@ -1288,24 +1768,7 @@ class AgentNodes:
         ]
         new_messages: list[BaseMessage] = []
 
-        effective_llm = self._llm
-        chosen_model = (tenant.tenant.llm_model or "").strip()
-        if chosen_model and chosen_model != "default":
-            if isinstance(effective_llm, DeterministicSalesChatModel):
-                effective_llm = effective_llm.model_copy(update={"model_name": chosen_model})
-            elif hasattr(effective_llm, "model"):
-                try:
-                    effective_llm = effective_llm.model_copy(update={"model": chosen_model})
-                except Exception:  # noqa: BLE001
-                    pass
-        active_model_name = (
-            getattr(effective_llm, "model_name", None)
-            or getattr(effective_llm, "model", None)
-            or chosen_model
-            or "gemini-3.8-flash"
-        )
-        lead.attributes["llm_model"] = str(active_model_name)
-
+        logger.info("Turno comercial tenant=%s stage=%s model=%s", tenant_id, stage.value, active_model_name)
         model_with_tools = effective_llm.bind_tools(bound_tools)
         iterations = 0
         final_ai_text = ""
@@ -1375,9 +1838,34 @@ class AgentNodes:
                 lead.status = LeadStatus.QUALIFIED
             lead.add_tag(StandardTag.QUALIFIED)
 
-        # Verifica se `trigger_human_handoff` já foi executada pelo modelo
+        # Se houve tentativa de handoff prematuro bloqueada e o modelo insistiu em texto de escalação/vazio,
+        # sintetiza resposta consultiva a partir dos resultados reais do catálogo.
+        if lead.attributes.pop("_premature_handoff_blocked", None) == "sim":
+            lower_reply = (final_ai_text or "").lower()
+            if not final_ai_text or any(
+                esc in lower_reply
+                for esc in ("coordenação clínica", "coordenacao clinica", "gerente comercial", "já te retorno", "ja te retorno")
+            ):
+                synth_tool_msgs = [
+                    ToolMessage(
+                        content=json.dumps(r.to_llm_payload(), ensure_ascii=False),
+                        tool_call_id=f"synth_{i}",
+                        name=r.tool,
+                    )
+                    for i, r in enumerate(recorded_results)
+                    if r.tool in ("search_catalog", "get_realtime_price") and r.ok
+                ]
+                if synth_tool_msgs:
+                    synth_ai = DeterministicSalesChatModel()._synthesize_from_tools(
+                        user_text,
+                        system_prompt,
+                        synth_tool_msgs,
+                    )
+                    final_ai_text = sanitize_whatsapp_formatting(_extract_ai_text(synth_ai.content))
+
+        # Verifica se `trigger_human_handoff` já foi executada pelo modelo (e não bloqueada/inválida)
         handoff_tool_result = next(
-            (r for r in recorded_results if r.tool == "trigger_human_handoff"),
+            (r for r in recorded_results if r.tool == "trigger_human_handoff" and r.ok and r.requires_human),
             None,
         )
         if handoff_tool_result is not None:
@@ -1418,6 +1906,63 @@ class AgentNodes:
         all_tools = [*(state.get("executed_tools") or []), *recorded_results]
         prices_ok, unbacked = verify_no_unbacked_prices(final_ai_text, all_tools)
         if not prices_ok:
+            # Auto-recuperação: se o modelo esqueceu de chamar get_delivery_info / search_catalog
+            # ou alucinou uma taxa (ex.: frete R$ 40,00 quando o frete oficial é Grátis),
+            # executa a tool determinística faltante e dá 1 chance de autocorreção antes do handoff.
+            loc_target = lead.attributes.get("bairro") or lead.attributes.get("cidade")
+            if (
+                loc_target
+                and not any(r.tool == "get_delivery_info" for r in recorded_results)
+                and "get_delivery_info" in tools_by_name
+            ):
+                try:
+                    await tools_by_name["get_delivery_info"].ainvoke({"city": str(loc_target)})
+                except Exception:  # noqa: BLE001
+                    pass
+            if (
+                not any(r.tool in ("search_catalog", "get_realtime_price") for r in recorded_results)
+                and "search_catalog" in tools_by_name
+            ):
+                try:
+                    await tools_by_name["search_catalog"].ainvoke({"query": user_text})
+                except Exception:  # noqa: BLE001
+                    pass
+
+            all_tools = [*(state.get("executed_tools") or []), *recorded_results]
+            prices_ok, unbacked = verify_no_unbacked_prices(final_ai_text, all_tools)
+
+            if not prices_ok and new_messages and isinstance(new_messages[-1], AIMessage):
+                # Remove o rascunho com preço não validado e solicita reescrita estrita ao modelo
+                new_messages.pop()
+                if working_messages and isinstance(working_messages[-1], AIMessage):
+                    working_messages.pop()
+                verified_payloads = [r.to_llm_payload() for r in all_tools if r.ok]
+                correction_instruction = (
+                    f"[CORREÇÃO OBRIGATÓRIA DO SISTEMA]: Sua resposta anterior citou valor(es) monetário(s) "
+                    f"não validado(s) pelas ferramentas ({', '.join(unbacked)}). Isso é proibido. "
+                    f"Dados oficiais validados pelas ferramentas: {json.dumps(verified_payloads, ensure_ascii=False)}. "
+                    f"Reescreva a resposta para o cliente usando EXCLUSIVAMENTE valores literais presentes nas "
+                    f"ferramentas (se o frete for Grátis / fee=0, diga que o frete é Grátis, sem citar valores em R$)."
+                )
+                try:
+                    retry_resp = await effective_llm.ainvoke(
+                        [*working_messages, HumanMessage(content=correction_instruction)]
+                    )
+                    retry_text = sanitize_whatsapp_formatting(
+                        _extract_ai_text(getattr(retry_resp, "content", retry_resp))
+                    )
+                    retry_ok, retry_unbacked = verify_no_unbacked_prices(retry_text, all_tools)
+                    if retry_ok and retry_text:
+                        final_ai_text = retry_text
+                        prices_ok = True
+                        unbacked = []
+                        new_messages.append(AIMessage(content=final_ai_text))
+                    else:
+                        unbacked = retry_unbacked or unbacked
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if not prices_ok:
             logger.error(
                 "Guardrail anti-alucinação bloqueou preços não validados %s %s",
                 unbacked,
@@ -1438,6 +1983,16 @@ class AgentNodes:
                 "handoff_suggested_action": "Informar o orçamento oficial validado ao cliente.",
                 "reply_text": None,
             }
+
+        # Detecta encerramento/desqualificação cordial da conversa (TAREFA 6) e cancela o Follow-up
+        closure_status = self._detect_conversation_closure(user_text, final_ai_text)
+        if closure_status is not None:
+            lead.status = closure_status
+            lead.attributes["followup_cancelled"] = "true"
+            lead.attributes["followup_cancelled_reason"] = closure_status.value
+            lead.attributes["followup_cancelled_at"] = self._clock().isoformat()
+            for fu_k in ("followup_count", "last_followup_at", "last_followup_strategy"):
+                lead.attributes.pop(fu_k, None)
 
         return {
             "lead": lead,
@@ -1496,8 +2051,14 @@ class AgentNodes:
         else:
             final_text = state.get("reply_text") or customer_msg or self._handoff.customer_message(reason, segment)
 
+        existing_msgs = state.get("messages") or []
+        handoff_msgs: list[BaseMessage] = []
+        if final_text and (not existing_msgs or not isinstance(existing_msgs[-1], AIMessage)):
+            handoff_msgs.append(AIMessage(content=final_text))
+
         return {
             "lead": lead,
+            "messages": handoff_msgs,
             "current_stage": ConversationStage.HANDOFF,
             "executed_tools": new_tools,
             "human_handoff_requested": True,
@@ -1533,6 +2094,50 @@ class AgentNodes:
         return {"outgoing_message": outgoing}
 
     # -------------------------------------------------------------- Helpers
+    @staticmethod
+    def _detect_conversation_closure(user_text: str, ai_text: str | None) -> LeadStatus | None:
+        norm_u = f" {normalize_text(user_text or '')} "
+        norm_a = f" {normalize_text(ai_text or '')} "
+        if any(
+            p in norm_a
+            for p in (
+                "torco para que consiga",
+                "torco muito para que",
+                "torco para que voce encontre",
+                "um abraco carinhoso",
+                "nao contamos com essa outra especialidade",
+                "estaremos de portas abertas",
+            )
+        ) or any(
+            p in norm_u
+            for p in (
+                "so atendo pela unimed",
+                "so posso pela unimed",
+                "so pela unimed",
+                "so pelo plano",
+                "so pelo convenio",
+                "queria direto pela unimed",
+                "vou procurar pela unimed",
+                "vou ver pela unimed",
+                "vou procurar pelo plano",
+                "vou ver pelo convenio",
+                "preciso pela unimed",
+                "nao posso particular",
+            )
+        ):
+            return LeadStatus.CLOSED_NOT_FIT
+        if any(
+            p in norm_u
+            for p in (
+                "nao tenho mais interesse",
+                "nao quero mais",
+                "ja fechei com outro",
+                "pode encerrar",
+            )
+        ) or "vou encerrar nosso atendimento por aqui" in norm_a:
+            return LeadStatus.CLOSED_LOST
+        return None
+
     @staticmethod
     def _find_unresolved_human_requirement(results: list[ToolResult]) -> ToolResult | None:
         for res in results:

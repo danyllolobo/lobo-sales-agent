@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from src.agent.graph import LeadConversationStore
 from src.core.schemas import (
@@ -45,6 +46,27 @@ from src.tools.handoff import AIPauseRegistry
 from src.tools.tenant_data import TenantDataStore
 
 logger = logging.getLogger("lobo.agent.followup")
+
+
+def _load_followup_history(lead: LeadProfile) -> list[dict[str, Any]]:
+    raw = lead.attributes.get("followup_history")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [x for x in parsed if isinstance(x, dict)]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def _append_followup_history(lead: LeadProfile, event: dict[str, Any]) -> None:
+    history = _load_followup_history(lead)
+    history.append(event)
+    if len(history) > 40:
+        history = history[-40:]
+    lead.attributes["followup_history"] = json.dumps(history, ensure_ascii=False)
 
 
 def _extract_first_name(raw_name: str | None) -> str:
@@ -241,8 +263,26 @@ class FollowUpService:
                 skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": "followup_disabled"})
                 continue
 
-            if lead.status not in (LeadStatus.IN_PROGRESS, LeadStatus.QUALIFIED):
+            if lead.status in (
+                LeadStatus.CLOSED_NOT_FIT,
+                LeadStatus.CLOSED_LOST,
+                LeadStatus.CLOSED_WON,
+                LeadStatus.HUMAN_HANDOFF,
+                LeadStatus.VISIT_SCHEDULED,
+                LeadStatus.WON,
+                LeadStatus.LOST,
+            ) or lead.status not in (LeadStatus.IN_PROGRESS, LeadStatus.QUALIFIED):
                 skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": f"status_{lead.status.value}"})
+                continue
+
+            if lead.attributes.get("followup_cancelled") == "true":
+                skipped.append(
+                    {
+                        "tenant_id": lead.tenant_id,
+                        "phone": mask_phone(lead.phone),
+                        "reason": "followup_cancelled",
+                    }
+                )
                 continue
 
             if last_role not in ("ia", "ai"):
@@ -251,6 +291,16 @@ class FollowUpService:
 
             if lead.ai_paused or await self._pause.is_paused(lead.tenant_id, lead.phone):
                 skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": "ai_paused"})
+                continue
+
+            if lead.attributes.get("followup_paused") == "true":
+                skipped.append(
+                    {
+                        "tenant_id": lead.tenant_id,
+                        "phone": mask_phone(lead.phone),
+                        "reason": "followup_paused_manual",
+                    }
+                )
                 continue
 
             steps = resolve_effective_steps(t_cfg)
@@ -324,6 +374,20 @@ class FollowUpService:
                 lead.attributes["followup_count"] = str(followup_count + 1)
                 lead.attributes["last_followup_at"] = now.isoformat()
                 lead.attributes["last_followup_strategy"] = current_step.strategy
+                lead.attributes.pop("followup_last_error", None)
+                _append_followup_history(
+                    lead,
+                    {
+                        "event": "sent",
+                        "step": followup_count + 1,
+                        "label": current_step.label,
+                        "strategy": current_step.strategy,
+                        "delay_minutes": required_minutes,
+                        "message": text,
+                        "message_id": res.message_id,
+                        "at": now.isoformat(),
+                    },
+                )
                 lead.last_interaction_at = now
                 history.append(AIMessage(content=text))
                 await self._conv_store.save(lead, history)
@@ -335,6 +399,21 @@ class FollowUpService:
                     mask_phone(lead.phone),
                     exc,
                 )
+                with contextlib.suppress(Exception):
+                    _, err_history = await self._conv_store.load(lead.tenant_id, lead.phone)
+                    lead.attributes["followup_last_error"] = f"{type(exc).__name__}: {exc}"[:200]
+                    _append_followup_history(
+                        lead,
+                        {
+                            "event": "failed",
+                            "step": followup_count + 1,
+                            "label": current_step.label,
+                            "strategy": current_step.strategy,
+                            "error": lead.attributes["followup_last_error"],
+                            "at": now.isoformat(),
+                        },
+                    )
+                    await self._conv_store.save(lead, err_history)
                 skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": "send_error"})
 
         return {
@@ -345,6 +424,357 @@ class FollowUpService:
             "eligible": eligible,
             "sent": sent,
             "skipped": skipped,
+        }
+
+    async def pause_lead_followup(
+        self,
+        tenant_id: str,
+        phone: str,
+        *,
+        reason: str = "Pausado manualmente pelo painel",
+    ) -> dict[str, Any]:
+        """Pausa o follow-up individual de um lead sem apagar seu histórico."""
+        now = self._clock()
+        lead, history = await self._conv_store.load(tenant_id, phone)
+        clean_reason = (reason or "Pausado manualmente pelo painel").strip()[:200]
+        lead.attributes["followup_paused"] = "true"
+        lead.attributes["followup_paused_reason"] = clean_reason
+        lead.attributes["followup_paused_at"] = now.isoformat()
+        _append_followup_history(
+            lead,
+            {
+                "event": "paused",
+                "step": int(lead.attributes.get("followup_count") or 0) + 1,
+                "reason": clean_reason,
+                "at": now.isoformat(),
+            },
+        )
+        await self._conv_store.save(lead, history)
+        return {
+            "tenant_id": tenant_id,
+            "phone": lead.phone,
+            "followup_paused": True,
+            "reason": clean_reason,
+            "paused_at": now.isoformat(),
+        }
+
+    async def resume_lead_followup(self, tenant_id: str, phone: str) -> dict[str, Any]:
+        """Retoma o follow-up individual de um lead pausado."""
+        now = self._clock()
+        lead, history = await self._conv_store.load(tenant_id, phone)
+        lead.attributes.pop("followup_paused", None)
+        lead.attributes.pop("followup_paused_reason", None)
+        lead.attributes.pop("followup_paused_at", None)
+        lead.attributes.pop("followup_last_error", None)
+        _append_followup_history(
+            lead,
+            {
+                "event": "resumed",
+                "step": int(lead.attributes.get("followup_count") or 0) + 1,
+                "reason": "Retomado manualmente pelo painel",
+                "at": now.isoformat(),
+            },
+        )
+        await self._conv_store.save(lead, history)
+        return {
+            "tenant_id": tenant_id,
+            "phone": lead.phone,
+            "followup_paused": False,
+            "resumed_at": now.isoformat(),
+        }
+
+    async def get_tenant_board(self, tenant_id: str) -> dict[str, Any]:
+        """Retorna a visão operacional completa de Follow-ups do cliente (KPIs + Kanban por etapa + Tabela)."""
+        now = self._clock()
+        tenant = self._store.get(tenant_id)
+        t_cfg = tenant.tenant
+        steps = resolve_effective_steps(t_cfg)
+        plan_spec = PLAN_SPECS.get(t_cfg.plan_tier) or PLAN_SPECS["pro"]
+        plan_allowed = bool(plan_spec.get("followup_allowed", True))
+
+        conversations = await self._conv_store.list_conversations(tenant_id=tenant_id)
+        step_columns: dict[int, dict[str, Any]] = {}
+        for idx, st in enumerate(steps, start=1):
+            step_columns[idx] = {
+                "step": idx,
+                "label": st.label,
+                "strategy": st.strategy,
+                "delay_minutes": st.delay_minutes,
+                "custom_message": st.custom_message or "",
+                "total_leads": 0,
+                "sent_count": 0,
+                "waiting_count": 0,
+                "replied_count": 0,
+                "paused_count": 0,
+                "interrupted_count": 0,
+                "failed_count": 0,
+                "next_execution_at": None,
+                "cards": [],
+            }
+
+        lead_rows: list[dict[str, Any]] = []
+        waiting_count = 0
+        replied_count = 0
+        paused_count = 0
+        completed_count = 0
+        failed_count = 0
+        total_sent_events = 0
+
+        for item in conversations:
+            lead: LeadProfile = item["lead"]
+            last_role = item.get("last_role")
+            followup_count = int(lead.attributes.get("followup_count") or 0)
+            fu_history = _load_followup_history(lead)
+            ai_paused_redis = await self._pause.is_paused(lead.tenant_id, lead.phone)
+            manual_fu_paused = lead.attributes.get("followup_paused") == "true"
+            last_error = lead.attributes.get("followup_last_error")
+
+            # Contabiliza envios realizados por etapa a partir do histórico (ou do followup_count)
+            sent_steps_recorded = {
+                int(ev.get("step") or 0)
+                for ev in fu_history
+                if ev.get("event") == "sent" and int(ev.get("step") or 0) in step_columns
+            }
+            for s_idx in range(1, min(followup_count, len(steps)) + 1):
+                sent_steps_recorded.add(s_idx)
+            for s_idx in sent_steps_recorded:
+                if s_idx in step_columns:
+                    step_columns[s_idx]["sent_count"] += 1
+                    total_sent_events += 1
+
+            # Determina o estado operacional do lead na régua
+            next_execution_at: str | None = None
+            due_in_minutes: float | None = None
+            next_step_num: int | None = None
+            next_step_label: str | None = None
+
+            if last_error:
+                fu_state = "failed"
+                status_label = "Com falha no envio"
+                status_reason = f"Erro no disparo: {last_error}"
+                board_step = min(len(steps), followup_count + 1) if steps else 1
+                failed_count += 1
+            elif manual_fu_paused:
+                fu_state = "paused"
+                status_label = "Pausado manualmente"
+                status_reason = lead.attributes.get("followup_paused_reason") or "Follow-up pausado manualmente pelo painel"
+                board_step = min(len(steps), max(1, followup_count + 1)) if steps else 1
+                paused_count += 1
+            elif lead.human_active or ai_paused_redis or lead.status == LeadStatus.HUMAN_HANDOFF:
+                fu_state = "paused"
+                status_label = "Pausado (Atendimento humano)"
+                status_reason = (
+                    f"Handoff humano ativo ({lead.attributes.get('last_handoff_reason') or 'atendente no controle'})"
+                )
+                board_step = min(len(steps), max(1, followup_count if followup_count > 0 else 1)) if steps else 1
+                paused_count += 1
+            elif (
+                lead.status
+                in (
+                    LeadStatus.VISIT_SCHEDULED,
+                    LeadStatus.CLOSED_NOT_FIT,
+                    LeadStatus.CLOSED_LOST,
+                    LeadStatus.CLOSED_WON,
+                    LeadStatus.WON,
+                    LeadStatus.LOST,
+                )
+                or lead.attributes.get("followup_cancelled") == "true"
+            ):
+                fu_state = "completed"
+                status_label = "Concluído (Convertido/Encerrado)"
+                status_reason = f"Fluxo encerrado com status {lead.status.value}"
+                board_step = min(len(steps), max(1, followup_count if followup_count > 0 else 1)) if steps else 1
+                completed_count += 1
+            elif followup_count >= len(steps) and len(steps) > 0:
+                fu_state = "completed"
+                status_label = "Concluído (Todas as etapas enviadas)"
+                status_reason = f"Concluiu os {len(steps)} toques da régua sem resposta"
+                board_step = len(steps)
+                completed_count += 1
+            elif last_role == "lead":
+                fu_state = "replied"
+                status_label = "Respondeu"
+                recovered_step = int(lead.attributes.get("last_followup_recovered_step") or 0)
+                board_step = min(len(steps), max(1, recovered_step or followup_count or 1)) if steps else 1
+                status_reason = (
+                    f"Lead respondeu após o {recovered_step}º toque"
+                    if recovered_step > 0
+                    else "Última mensagem foi enviada pelo próprio lead"
+                )
+                replied_count += 1
+            elif not t_cfg.followup_enabled or not plan_allowed:
+                fu_state = "paused"
+                status_label = "Régua desativada no cliente"
+                status_reason = "Follow-up global do cliente está desativado ou indisponível no plano"
+                board_step = min(len(steps), max(1, followup_count + 1)) if steps else 1
+                paused_count += 1
+            else:
+                fu_state = "waiting"
+                next_step_idx = min(followup_count, len(steps) - 1)
+                target_step = steps[next_step_idx]
+                next_step_num = next_step_idx + 1
+                next_step_label = target_step.label
+                board_step = next_step_num
+                next_dt = lead.last_interaction_at + timedelta(minutes=target_step.delay_minutes)
+                next_execution_at = next_dt.isoformat()
+                due_in_minutes = round((next_dt - now).total_seconds() / 60.0, 1)
+                status_label = f"Aguardando {next_step_num}º toque"
+                if due_in_minutes <= 0:
+                    status_reason = f"Pronto para disparo do {next_step_num}º toque ({target_step.label})"
+                else:
+                    status_reason = f"Aguardando {target_step.delay_minutes} min de inatividade para o {next_step_num}º toque"
+                waiting_count += 1
+
+            row = {
+                "tenant_id": lead.tenant_id,
+                "phone": lead.phone,
+                "phone_masked": mask_phone(lead.phone),
+                "name": lead.name or "Sem nome confirmado",
+                "lead_status": lead.status.value,
+                "followup_state": fu_state,
+                "state": fu_state,
+                "status_label": status_label,
+                "status_reason": status_reason,
+                "reason": status_reason,
+                "board_step": board_step,
+                "followup_count": followup_count,
+                "total_steps": len(steps),
+                "last_followup_at": lead.attributes.get("last_followup_at"),
+                "last_followup_strategy": lead.attributes.get("last_followup_strategy"),
+                "last_followup_replied_at": lead.attributes.get("last_followup_replied_at"),
+                "last_interaction_at": lead.last_interaction_at.isoformat(),
+                "created_at": lead.first_seen_at.isoformat(),
+                "next_step": next_step_num,
+                "next_step_label": next_step_label,
+                "next_execution_at": next_execution_at,
+                "due_in_minutes": due_in_minutes,
+                "followup_paused": manual_fu_paused,
+                "ai_paused": bool(lead.human_active or ai_paused_redis),
+                "last_role": last_role,
+                "last_preview": item.get("last_preview") or "",
+                "message_count": item.get("message_count") or 0,
+                "history_count": len(fu_history),
+            }
+            lead_rows.append(row)
+
+            if board_step in step_columns:
+                col = step_columns[board_step]
+                col["total_leads"] += 1
+                if fu_state == "waiting":
+                    col["waiting_count"] += 1
+                    if next_execution_at and (
+                        col["next_execution_at"] is None or next_execution_at < col["next_execution_at"]
+                    ):
+                        col["next_execution_at"] = next_execution_at
+                elif fu_state == "replied":
+                    col["replied_count"] += 1
+                elif fu_state == "paused":
+                    col["paused_count"] += 1
+                elif fu_state == "completed":
+                    col["interrupted_count"] += 1
+                elif fu_state == "failed":
+                    col["failed_count"] += 1
+                col["cards"].append(row)
+
+        ordered_steps = [step_columns[idx] for idx in sorted(step_columns)]
+        return {
+            "tenant_id": tenant_id,
+            "display_name": t_cfg.display_name,
+            "followup_enabled": t_cfg.followup_enabled,
+            "plan_tier": t_cfg.plan_tier,
+            "plan_allowed": plan_allowed,
+            "summary": {
+                "total_leads": len(lead_rows),
+                "total_tracked": len(lead_rows),
+                "waiting_count": waiting_count,
+                "awaiting_next": waiting_count,
+                "replied_count": replied_count,
+                "paused_count": paused_count,
+                "completed_count": completed_count,
+                "failed_count": failed_count,
+                "total_sent_events": total_sent_events,
+            },
+            "steps": ordered_steps,
+            "kanban_columns": ordered_steps,
+            "leads": lead_rows,
+        }
+
+    async def get_lead_followup_detail(self, tenant_id: str, phone: str) -> dict[str, Any]:
+        """Retorna o histórico detalhado de follow-up e conversa de um lead específico (R5.3)."""
+        now = self._clock()
+        tenant = self._store.get(tenant_id)
+        t_cfg = tenant.tenant
+        steps = resolve_effective_steps(t_cfg)
+        lead, messages = await self._conv_store.load(tenant_id, phone)
+        ai_paused_redis = await self._pause.is_paused(lead.tenant_id, lead.phone)
+        manual_fu_paused = lead.attributes.get("followup_paused") == "true"
+        followup_count = int(lead.attributes.get("followup_count") or 0)
+        fu_history = _load_followup_history(lead)
+
+        # Se houve toques enviados antes da auditoria de histórico detalhado, reconstrói linha de base
+        if followup_count > 0 and not any(ev.get("event") == "sent" for ev in fu_history):
+            for idx in range(1, min(followup_count, len(steps)) + 1):
+                st = steps[idx - 1]
+                fu_history.append(
+                    {
+                        "event": "sent",
+                        "step": idx,
+                        "label": st.label,
+                        "strategy": st.strategy,
+                        "delay_minutes": st.delay_minutes,
+                        "message": build_followup_message(lead, t_cfg.display_name, t_cfg.segment, step=st),
+                        "at": lead.attributes.get("last_followup_at") or lead.last_interaction_at.isoformat(),
+                    }
+                )
+
+        next_step_info: dict[str, Any] | None = None
+        if (
+            not manual_fu_paused
+            and lead.attributes.get("followup_cancelled") != "true"
+            and not lead.human_active
+            and not ai_paused_redis
+            and lead.status in (LeadStatus.IN_PROGRESS, LeadStatus.QUALIFIED)
+            and followup_count < len(steps)
+        ):
+            st = steps[followup_count]
+            next_dt = lead.last_interaction_at + timedelta(minutes=st.delay_minutes)
+            next_step_info = {
+                "step": followup_count + 1,
+                "label": st.label,
+                "strategy": st.strategy,
+                "delay_minutes": st.delay_minutes,
+                "scheduled_at": next_dt.isoformat(),
+                "due_in_minutes": round((next_dt - now).total_seconds() / 60.0, 1),
+                "preview_message": build_followup_message(lead, t_cfg.display_name, t_cfg.segment, step=st),
+            }
+
+        serialized_messages: list[dict[str, Any]] = []
+        for m in messages[-30:]:
+            role = "lead" if isinstance(m, HumanMessage) else ("ia" if isinstance(m, AIMessage) else "tool")
+            if role in ("lead", "ia"):
+                serialized_messages.append({"role": role, "content": str(m.content)})
+
+        return {
+            "tenant_id": tenant_id,
+            "phone": lead.phone,
+            "phone_masked": mask_phone(lead.phone),
+            "name": lead.name or "Sem nome confirmado",
+            "status": lead.status.value,
+            "entered_at": lead.first_seen_at.isoformat(),
+            "last_interaction_at": lead.last_interaction_at.isoformat(),
+            "followup_count": followup_count,
+            "total_steps": len(steps),
+            "followup_paused": manual_fu_paused,
+            "followup_paused_reason": lead.attributes.get("followup_paused_reason"),
+            "ai_paused": bool(lead.human_active or ai_paused_redis),
+            "last_followup_at": lead.attributes.get("last_followup_at"),
+            "last_followup_replied_at": lead.attributes.get("last_followup_replied_at"),
+            "last_followup_recovered_step": lead.attributes.get("last_followup_recovered_step"),
+            "next_step": next_step_info,
+            "events": fu_history,
+            "followup_history": fu_history,
+            "messages": serialized_messages,
+            "attributes": lead.attributes,
         }
 
 
@@ -439,7 +869,25 @@ class FollowUpScheduler:
 def reset_followup_cadence(lead: LeadProfile) -> bool:
     """Lead respondeu: a régua recomeça do 1º toque na próxima vez que ele silenciar."""
     changed = False
-    for key in ("followup_count", "last_followup_at", "last_followup_strategy"):
+    prev_count_raw = lead.attributes.get("followup_count")
+    try:
+        prev_count = int(prev_count_raw or 0)
+    except ValueError:
+        prev_count = 0
+    if prev_count > 0:
+        now_iso = utcnow().isoformat()
+        lead.attributes["last_followup_replied_at"] = now_iso
+        lead.attributes["last_followup_recovered_step"] = str(prev_count)
+        _append_followup_history(
+            lead,
+            {
+                "event": "replied",
+                "step": prev_count,
+                "reason": f"Lead respondeu após o {prev_count}º toque",
+                "at": now_iso,
+            },
+        )
+    for key in ("followup_count", "last_followup_at", "last_followup_strategy", "followup_last_error"):
         if lead.attributes.pop(key, None) is not None:
             changed = True
     return changed

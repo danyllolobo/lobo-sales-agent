@@ -111,6 +111,8 @@ async def _get(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Resp
 async def _test_gemini(settings: Settings, client: httpx.AsyncClient, _store: Any) -> str:
     assert settings.google_api_key is not None
     model = settings.gemini_model
+    if model.startswith(("gpt-", "o1", "o3", "o4")):
+        model = "gemini-3.8-flash"
     resp = await _get(
         client,
         f"{GEMINI_API}/models/{quote(model, safe='')}",

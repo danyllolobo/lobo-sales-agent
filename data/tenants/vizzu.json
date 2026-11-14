@@ -6,65 +6,645 @@
     "segment": "psychology",
     "whatsapp_provider": "waha",
     "crm_provider": "ghl",
-    "timezone": "America/Sao_Paulo"
+    "timezone": "America/Sao_Paulo",
+    "active": true,
+    "llm_model": "gemini-4-hydrogen",
+    "custom_instructions": "1. IDENTIDADE E POSTURA DE ACOLHIMENTO VIZZU PSICOLOGIA:\n- Você faz parte da equipe de acolhimento da Vizzu Psicologia (Tv. Francisco Caldeira Castelo Branco, Nº 834 - Fátima, Belém - PA).\n- Mantenha postura acolhedora, serena, ética e empática. Nunca faça diagnósticos clínicos, nunca interprete sintomas como laudo e nunca prometa curas ou resultados terapêuticos.\n\n2. REGRA DE DESCOBERTA CONSULTIVA ANTES DO PREÇO:\n- Se o cliente fizer uma abordagem aberta ou vier de anúncio sem perguntar preço diretamente, NÃO despeje preços, quantidade de sessões ou parcelamentos no primeiro contato: acolha com carinho, explique em 1 linha simples como funciona o cuidado e faça UMA pergunta de descoberta (ex.: idade da criança/paciente ou o que motivou a procura).\n- Se o cliente perguntar o preço diretamente, consulte as ferramentas (`search_catalog` / `get_realtime_price`); caso existam protocolos por faixa etária e falte a idade, pergunte a idade com simpatia antes de informar o valor.\n\n3. CONSULTA OBRIGATÓRIA ÀS FERRAMENTAS (ZERO PRODUTO HARDCODED — REGRA ANTI-HANDOFF PREMATURO):\n- Use sempre `search_catalog` e `get_realtime_price` como única fonte de verdade para saber quais serviços, faixas etárias, modalidades, profissionais e valores existem.\n- Nunca transfira para a coordenação clínica por falta de uma informação simples que o próprio cliente pode responder (como a idade do paciente ou a modalidade desejada).\n\n4. MÉDICOS, ESPECIALIDADES E CONVÊNIOS/REEMBOLSO:\n- A Vizzu conta com médicos Psiquiatras e Psicólogos/Neuropsicólogos particulares. Se o cliente perguntar por outras especialidades médicas que não constam no catálogo (ex.: neuropediatra, endocrinologista, fonoaudiólogo), esclareça gentilmente que na clínica atuamos com Psicologia, Neuropsicologia e Psiquiatria.\n- Atendemos exclusivamente na modalidade particular (não atendemos direto por convênios/Unimed), mas emitimos recibo detalhado para solicitação de reembolso junto ao plano de saúde, conforme as regras do convênio do paciente.\n- Todos os parcelamentos no cartão possuem acréscimo/juros da operadora.\n- Se o cliente informar que só pode realizar o atendimento diretamente pela rede credenciada do convênio/Unimed ou buscar exclusivamente especialidade que a clínica não atende, despeça-se com carinho e encerre cordialmente a conversa.",
+    "plan_tier": "pro",
+    "monthly_turn_limit": 2500,
+    "followup_enabled": true,
+    "followup_delay_minutes": 5,
+    "followup_max_attempts": 4,
+    "followup_steps": [
+      {
+        "step": 1,
+        "delay_minutes": 5,
+        "label": "1º Toque — Mesmo Dia (Retomada Quente)",
+        "strategy": "warm_check"
+      },
+      {
+        "step": 2,
+        "delay_minutes": 1440,
+        "label": "2º Toque — Dia Seguinte (+1 dia)",
+        "strategy": "value_reinforce"
+      },
+      {
+        "step": 3,
+        "delay_minutes": 4320,
+        "label": "3º Toque — Reativação Consultiva (+3 dias)",
+        "strategy": "objection_break"
+      },
+      {
+        "step": 4,
+        "delay_minutes": 10080,
+        "label": "4º Toque — Despedida Sem Pressão (+7 dias)",
+        "strategy": "breakup"
+      }
+    ],
+    "debounce_silence_seconds": 20.0,
+    "debounce_max_window_seconds": 25.0,
+    "split_messages": true
   },
   "business_info": {
     "hours": "[DEMO] Segunda a sexta, das 8h às 19h (atendimentos presenciais e online).",
-    "location": "[DEMO] Rua Exemplo, 200, sala 304 - atendimento presencial e online para todo o Brasil.",
+    "location": "Tv. Francisco Caldeira Castelo Branco, No 834 - Fátima, Belém - PA, 66063-000",
     "warranty": "[DEMO] Não se aplica.",
-    "payment_methods": "[DEMO] Pix e cartão de crédito. Emitimos recibo para reembolso do plano de saúde."
+    "payment_methods": "[DEMO] Pix e cartão de crédito (parcelamento com acréscimo/juros da operadora). Atendimento particular com emissão de recibo detalhado para solicitação de reembolso no plano de saúde."
   },
   "catalog": {
+    "currency": "BRL",
     "price_max_age_days": 365,
     "synonyms": {
-      "psicoterapia": ["terapia", "psicologo", "psicologa", "sessao", "consulta"],
-      "infantil": ["crianca", "filho", "filha", "kids"],
-      "adulto": ["para mim", "adulta"],
-      "neuropsicologica": ["neuropsicologia", "avaliacao neuro", "tdah", "autismo", "tea", "laudo"]
+      "psicoterapia": [
+        "terapia",
+        "psicologo",
+        "psicologa",
+        "sessao",
+        "acompanhamento psicologico"
+      ],
+      "psiquiatria": [
+        "psiquiatra",
+        "medico psiquiatra",
+        "consulta psiquiatrica",
+        "medica psiquiatra",
+        "receita medica",
+        "medicamento"
+      ],
+      "infantil": [
+        "crianca",
+        "filho",
+        "filha",
+        "kids"
+      ],
+      "adulto": [
+        "para mim",
+        "adulta",
+        "adolescente"
+      ],
+      "neuropsicologica": [
+        "neuropsicologia",
+        "avaliacao neuro",
+        "tdah",
+        "autismo",
+        "tea",
+        "laudo neuropsicologico"
+      ],
+      "avaliacao psicologica": [
+        "psicodiagnostico",
+        "avaliacao emocional"
+      ]
     },
     "items": [
       {
-        "item_id": "VZ-PSI-ADULTO",
-        "name": "Psicoterapia individual (adulto) - sessão de 50 min",
+        "item_id": "VZ-PSI-AVULSA",
+        "name": "Psicoterapia Individual (Sessão Avulsa)",
         "category": "servico",
-        "featured": true,
-        "description": "Atendimento presencial ou online com psicólogo(a) da equipe.",
-        "attributes": {"publico": "adulto", "duracao": "50 minutos", "modalidade": "presencial ou online"},
-        "tags": ["psicoterapia", "adulto"],
-        "price": {"amount": "180.00", "max_installments": 1, "updated_at": "2026-11-01T09:00:00-03:00"},
+        "description": "Sessão avulsa de psicoterapia para todas as idades (presencial para todas as idades ou online para 18+ anos), com duração de 50 minutos.",
+        "attributes": {
+          "publico": "todas as idades",
+          "idade": "todas as idades",
+          "duracao": "50 minutos",
+          "modalidade": "presencial ou online (18+)",
+          "sessões": "1 sessão avulsa"
+        },
+        "tags": [
+          "psicoterapia",
+          "terapia",
+          "psicologo",
+          "psicologa",
+          "individual",
+          "avulsa",
+          "adulto",
+          "infantil"
+        ],
+        "price": {
+          "amount": "189.00",
+          "max_installments": 1,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
         "variants": [
-          {"code": "pacote-4", "name": "Pacote mensal com 4 sessões", "price": {"amount": "640.00", "max_installments": 2, "updated_at": "2026-11-01T09:00:00-03:00"}}
-        ]
+          {
+            "code": "pacote-4",
+            "name": "Combo com 4 sessões (R$ 699,00 em até 4x com juros)",
+            "price": {
+              "amount": "699.00",
+              "max_installments": 4,
+              "interest_free": false,
+              "updated_at": "2026-11-12T16:00:00Z",
+              "note": "Parcelamento em até 4x no cartão com juros da operadora."
+            },
+            "in_stock": true
+          }
+        ],
+        "featured": true,
+        "in_stock": true,
+        "active": true
       },
       {
-        "item_id": "VZ-PSI-INFANTIL",
-        "name": "Psicoterapia infantil - sessão de 50 min",
+        "item_id": "VZ-PSI-COMBO-4",
+        "name": "Psicoterapia Individual (Combo com 4 sessões)",
         "category": "servico",
+        "description": "Combo mensal com 4 sessões de psicoterapia para todas as idades (presencial para todas as idades ou online para 18+ anos).",
+        "attributes": {
+          "publico": "todas as idades",
+          "idade": "todas as idades",
+          "duracao": "50 minutos por sessão",
+          "modalidade": "presencial ou online (18+)",
+          "sessões": "4 sessões"
+        },
+        "tags": [
+          "psicoterapia",
+          "terapia",
+          "pacote",
+          "combo",
+          "mensal"
+        ],
+        "price": {
+          "amount": "699.00",
+          "max_installments": 4,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z",
+          "note": "Parcelamento em até 4x no cartão com juros da operadora."
+        },
+        "variants": [],
         "featured": true,
-        "description": "Atendimento com psicólogo(a) especializado(a) em crianças, com devolutivas aos pais.",
-        "attributes": {"publico": "infantil", "duracao": "50 minutos", "modalidade": "presencial"},
-        "tags": ["psicoterapia", "infantil"],
-        "price": {"amount": "190.00", "max_installments": 1, "updated_at": "2026-11-01T09:00:00-03:00"}
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-MED-PSIQUIATRIA",
+        "name": "Consulta Psiquiátrica",
+        "category": "servico",
+        "description": "Atendimento médico psiquiátrico para todas as idades, voltado ao diagnóstico e tratamento de transtornos emocionais e comportamentais (incluindo prescrição de medicamentos quando indicado). Presencial ou Online.",
+        "attributes": {
+          "publico": "todas as idades",
+          "idade": "todas as idades",
+          "modalidade": "presencial ou online",
+          "profissional": "médico psiquiatra"
+        },
+        "tags": [
+          "psiquiatria",
+          "psiquiatra",
+          "consulta",
+          "medico",
+          "medica",
+          "receita",
+          "medicamento"
+        ],
+        "price": {
+          "amount": "350.00",
+          "max_installments": 3,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z",
+          "note": "Atendimento particular com emissão de recibo para reembolso."
+        },
+        "variants": [],
+        "featured": true,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-MED-LAUDO-PSIQUATRICO",
+        "name": "Laudo Psiquiátrico",
+        "category": "servico",
+        "description": "Emissão de laudo médico psiquiátrico para todas as idades, destinado a pacientes que já possuem laudo neuropsicológico e necessitam de laudo médico psiquiátrico após consulta. Apenas Presencial.",
+        "attributes": {
+          "publico": "todas as idades",
+          "idade": "todas as idades",
+          "modalidade": "apenas presencial",
+          "profissional": "médico psiquiatra"
+        },
+        "tags": [
+          "psiquiatria",
+          "psiquiatra",
+          "laudo psiquiatrico",
+          "laudo medico"
+        ],
+        "price": {
+          "amount": "797.00",
+          "max_installments": 6,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z",
+          "note": "Apenas presencial, para quem já possui laudo neuropsicológico."
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-AVAL-PSI-IN-1",
+        "name": "Combo de Avaliação Psicológica Infantil I (0 a 5 anos)",
+        "category": "servico",
+        "description": "Avaliação psicológica infantil (0 a 5 anos) com 5 sessões incluindo devolutiva e emissão de laudo psicológico. Apenas Presencial (sessão avulsa: R$ 199,00).",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "0 a 5 anos",
+          "sessões": "5 sessões com laudo e devolutiva",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "avaliacao psicologica",
+          "psicodiagnostico",
+          "infantil"
+        ],
+        "price": {
+          "amount": "997.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z",
+          "note": "Sessão avulsa de avaliação psicológica (0 a 5 anos): R$ 199,00."
+        },
+        "variants": [
+          {
+            "code": "sessao-avulsa",
+            "name": "Sessão avulsa de Avaliação Psicológica Infantil I (R$ 199,00)",
+            "price": {
+              "amount": "199.00",
+              "max_installments": 1,
+              "interest_free": false,
+              "updated_at": "2026-11-12T16:00:00Z"
+            },
+            "in_stock": true
+          }
+        ],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-AVAL-PSI-IN-2",
+        "name": "Combo de Avaliação Psicológica Infantil II (6 a 12 anos)",
+        "category": "servico",
+        "description": "Avaliação psicológica infantil (6 a 12 anos) com 5 sessões incluindo devolutiva e emissão de laudo psicológico. Apenas Presencial (sessão avulsa: R$ 179,00).",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "6 a 12 anos",
+          "sessões": "5 sessões com laudo e devolutiva",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "avaliacao psicologica",
+          "psicodiagnostico",
+          "infantil"
+        ],
+        "price": {
+          "amount": "997.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z",
+          "note": "Sessão avulsa de avaliação psicológica (6 a 12 anos): R$ 179,00."
+        },
+        "variants": [
+          {
+            "code": "sessao-avulsa",
+            "name": "Sessão avulsa de Avaliação Psicológica Infantil II (R$ 179,00)",
+            "price": {
+              "amount": "179.00",
+              "max_installments": 1,
+              "interest_free": false,
+              "updated_at": "2026-11-12T16:00:00Z"
+            },
+            "in_stock": true
+          }
+        ],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-AVAL-PSI-AD",
+        "name": "Combo de Avaliação Psicológica (13+ anos / Adolescentes e Adultos)",
+        "category": "servico",
+        "description": "Avaliação psicológica para adolescentes e adultos (a partir de 13 anos) com 5 sessões incluindo devolutiva e laudo. Presencial ou Online (18+) (sessão avulsa: R$ 159,00).",
+        "attributes": {
+          "publico": "adolescente e adulto (a partir de 13 anos)",
+          "idade": "a partir de 13 anos",
+          "sessões": "5 sessões com laudo e devolutiva",
+          "modalidade": "presencial ou online (18+)"
+        },
+        "tags": [
+          "avaliacao psicologica",
+          "psicodiagnostico",
+          "adulto",
+          "adolescente"
+        ],
+        "price": {
+          "amount": "695.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z",
+          "note": "Sessão avulsa de avaliação psicológica (13+ anos): R$ 159,00."
+        },
+        "variants": [
+          {
+            "code": "sessao-avulsa",
+            "name": "Sessão avulsa de Avaliação Psicológica (R$ 159,00)",
+            "price": {
+              "amount": "159.00",
+              "max_installments": 1,
+              "interest_free": false,
+              "updated_at": "2026-11-12T16:00:00Z"
+            },
+            "in_stock": true
+          }
+        ],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-AVAL-NEURO-IN-1",
+        "name": "Combo de Avaliação Neuropsicológica Infantil I (0 a 5 anos)",
+        "category": "servico",
+        "description": "Investigação aprofundada de funções cognitivas (atenção, memória, funções executivas) para crianças de 0 a 5 anos. Indispensável para suporte diagnóstico de TDAH, TEA e dificuldades de desenvolvimento. Inclui testes padronizados e laudo técnico detalhado (8 sessões - incluindo devolutiva).",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "0 a 5 anos",
+          "sessões": "8 sessões incluindo devolutiva",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "neuropsicologica",
+          "neuropsicologia",
+          "avaliacao",
+          "laudo",
+          "tdah",
+          "autismo",
+          "tea",
+          "infantil"
+        ],
+        "price": {
+          "amount": "1998.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:08:50.596000Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-AVAL-NEURO-IN-2",
+        "name": "Combo de Avaliação Neuropsicológica Infantil II (6 a 12 anos)",
+        "category": "servico",
+        "description": "Investigação aprofundada de funções cognitivas (atenção, memória, funções executivas) para crianças de 6 a 12 anos. Indispensável para suporte diagnóstico de TDAH, TEA e dificuldades de aprendizagem. Inclui testes padronizados e laudo técnico detalhado (8 sessões - incluindo devolutiva).",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "6 a 12 anos",
+          "sessões": "8 sessões incluindo devolutiva",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "neuropsicologica",
+          "neuropsicologia",
+          "avaliacao",
+          "laudo",
+          "tdah",
+          "autismo",
+          "tea",
+          "infantil"
+        ],
+        "price": {
+          "amount": "1797.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:09:40.522000Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
       },
       {
         "item_id": "VZ-AVAL-NEURO",
-        "name": "Avaliação neuropsicológica",
+        "name": "Combo de Avaliação Neuropsicológica (13+ anos / Adolescentes e Adultos)",
         "category": "servico",
-        "description": "Investigação de atenção, memória, TDAH, TEA e outras condições, com laudo.",
-        "attributes": {"publico": "infantil e adulto", "modalidade": "presencial"},
-        "tags": ["neuropsicologica", "laudo"],
-        "price": {"amount": null, "note": "O valor depende do protocolo definido na entrevista inicial."}
+        "description": "Investigação de atenção, memória, TDAH, TEA e funções cognitivas para adolescentes e adultos (a partir de 13 anos), com testes padronizados e laudo técnico detalhado (8 sessões - incluindo devolutiva). Apenas Presencial.",
+        "attributes": {
+          "publico": "adolescente e adulto (a partir de 13 anos)",
+          "idade": "a partir de 13 anos",
+          "sessões": "8 sessões incluindo devolutiva",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "neuropsicologica",
+          "neuropsicologia",
+          "avaliacao",
+          "laudo",
+          "tdah",
+          "autismo",
+          "tea",
+          "adulto",
+          "adolescente"
+        ],
+        "price": {
+          "amount": "1597.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:08:56.434000Z",
+          "note": "Parcelamento no cartão com juros da operadora."
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-COMBO-PSI-PSIQ-IN-1",
+        "name": "Combo Duplo Avaliação Psicológica + Consulta Psiquiátrica Infantil I (0 a 5 anos)",
+        "category": "servico",
+        "description": "Combo integrado de Avaliação Psicológica Infantil I (0 a 5 anos) + Consulta com Médico Psiquiatra. Apenas Presencial.",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "0 a 5 anos",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "combo duplo",
+          "avaliacao com psiquiatra"
+        ],
+        "price": {
+          "amount": "1998.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-COMBO-PSI-PSIQ-IN-2",
+        "name": "Combo Duplo Avaliação Psicológica + Consulta Psiquiátrica Infantil II (6 a 12 anos)",
+        "category": "servico",
+        "description": "Combo integrado de Avaliação Psicológica Infantil II (6 a 12 anos) + Consulta com Médico Psiquiatra. Apenas Presencial.",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "6 a 12 anos",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "combo duplo",
+          "avaliacao com psiquiatra"
+        ],
+        "price": {
+          "amount": "1797.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-COMBO-PSI-PSIQ-AD",
+        "name": "Combo Duplo Avaliação Psicológica + Consulta Psiquiátrica (13+ anos)",
+        "category": "servico",
+        "description": "Combo integrado de Avaliação Psicológica (13+ anos / Adolescentes e Adultos) + Consulta com Médico Psiquiatra. Apenas Presencial.",
+        "attributes": {
+          "publico": "adolescente e adulto (a partir de 13 anos)",
+          "idade": "a partir de 13 anos",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "combo duplo",
+          "avaliacao com psiquiatra"
+        ],
+        "price": {
+          "amount": "1597.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-COMBO-NEURO-PSIQ-IN-1",
+        "name": "Combo Duplo Avaliação Neuropsicológica + Consulta Psiquiátrica Infantil I (0 a 5 anos)",
+        "category": "servico",
+        "description": "Combo integrado de Avaliação Neuropsicológica Infantil I (0 a 5 anos) + Consulta com Médico Psiquiatra. Apenas Presencial.",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "0 a 5 anos",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "combo duplo",
+          "neuro e psiquiatra"
+        ],
+        "price": {
+          "amount": "2599.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-COMBO-NEURO-PSIQ-IN-2",
+        "name": "Combo Duplo Avaliação Neuropsicológica + Consulta Psiquiátrica Infantil II (6 a 12 anos)",
+        "category": "servico",
+        "description": "Combo integrado de Avaliação Neuropsicológica Infantil II (6 a 12 anos) + Consulta com Médico Psiquiatra. Apenas Presencial.",
+        "attributes": {
+          "publico": "infantil",
+          "idade": "6 a 12 anos",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "combo duplo",
+          "neuro e psiquiatra"
+        ],
+        "price": {
+          "amount": "2399.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
+      },
+      {
+        "item_id": "VZ-COMBO-NEURO-PSIQ-AD",
+        "name": "Combo Duplo Avaliação Neuropsicológica + Consulta Psiquiátrica (13+ anos)",
+        "category": "servico",
+        "description": "Combo integrado de Avaliação Neuropsicológica (13+ anos / Adolescentes e Adultos) + Consulta com Médico Psiquiatra. Apenas Presencial.",
+        "attributes": {
+          "publico": "adolescente e adulto (a partir de 13 anos)",
+          "idade": "a partir de 13 anos",
+          "modalidade": "apenas presencial"
+        },
+        "tags": [
+          "combo duplo",
+          "neuro e psiquiatra"
+        ],
+        "price": {
+          "amount": "2199.00",
+          "max_installments": 10,
+          "interest_free": false,
+          "updated_at": "2026-11-12T16:00:00Z"
+        },
+        "variants": [],
+        "featured": false,
+        "in_stock": true,
+        "active": true
       }
     ]
   },
+  "delivery": {
+    "zones": [],
+    "neighborhoods": {},
+    "pickup_available": true
+  },
   "calendar": {
     "services": [
-      {"service_id": "triagem_online", "name": "Triagem inicial online (gratuita)", "duration_minutes": 20, "capacity": 2}
+      {
+        "service_id": "triagem_online",
+        "name": "Triagem inicial online (gratuita)",
+        "duration_minutes": 20,
+        "capacity": 2,
+        "description": ""
+      }
     ],
-    "working_hours": {"mon": ["08:00-12:00", "13:00-19:00"], "tue": ["08:00-12:00", "13:00-19:00"], "wed": ["08:00-12:00", "13:00-19:00"], "thu": ["08:00-12:00", "13:00-19:00"], "fri": ["08:00-12:00", "13:00-19:00"]},
+    "working_hours": {
+      "mon": [
+        "08:00-12:00",
+        "13:00-19:00"
+      ],
+      "tue": [
+        "08:00-12:00",
+        "13:00-19:00"
+      ],
+      "wed": [
+        "08:00-12:00",
+        "13:00-19:00"
+      ],
+      "thu": [
+        "08:00-12:00",
+        "13:00-19:00"
+      ],
+      "fri": [
+        "08:00-12:00",
+        "13:00-19:00"
+      ]
+    },
     "slot_step_minutes": 30,
     "min_notice_minutes": 120,
-    "horizon_days": 14
+    "horizon_days": 14,
+    "blackout_dates": []
   },
   "crm": {
     "ghl": {
@@ -74,4 +654,3 @@
     }
   }
 }
-

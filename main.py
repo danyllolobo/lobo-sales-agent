@@ -138,6 +138,12 @@ def create_app(
             return crm_cache[tenant.tenant_id]
 
         pause_registry = AIPauseRegistry(redis)
+        sandbox = SandboxGuard(
+            redis,
+            environment=settings.environment,
+            config_path=settings.sandbox_config_path,
+            seed_phones=settings.sandbox_allowed_phones,
+        )
         geo = OpenGeoLookup() if settings.geo_enabled else None
         catalog = CatalogService(store, geo=geo)
         calendar = CalendarService(store)
@@ -146,15 +152,10 @@ def create_app(
             pause_registry,
             crm_resolver,
             pause_hours=settings.ai_pause_hours,
+            sandbox=sandbox,
         )
         conv_store = LeadConversationStore(redis)
         transcriber = AudioTranscriber(settings)
-        sandbox = SandboxGuard(
-            redis,
-            environment=settings.environment,
-            config_path=settings.sandbox_config_path,
-            seed_phones=settings.sandbox_allowed_phones,
-        )
 
         app.state.settings = settings
         app.state.redis = redis
@@ -175,12 +176,18 @@ def create_app(
 
         flush_handler = on_flush or default_agent_flush
         sb_cfg = await sandbox.get_config()
-        effective_silence = sb_cfg.debounce_silence_seconds or settings.debounce_silence_seconds
-        effective_max_window = sb_cfg.debounce_max_window_seconds or max(
-            settings.debounce_max_window_seconds, effective_silence + 5.0
-        )
-        if sb_cfg.split_messages is not None:
-            settings.split_messages = sb_cfg.split_messages
+        if sb_cfg.updated_at is not None:
+            effective_silence = sb_cfg.debounce_silence_seconds or settings.debounce_silence_seconds
+            effective_max_window = sb_cfg.debounce_max_window_seconds or max(
+                settings.debounce_max_window_seconds, effective_silence + 5.0
+            )
+            if sb_cfg.split_messages is not None:
+                settings.split_messages = sb_cfg.split_messages
+            if sb_cfg.llm_model:
+                settings.gemini_model = sb_cfg.llm_model
+        else:
+            effective_silence = settings.debounce_silence_seconds
+            effective_max_window = settings.debounce_max_window_seconds
         buffer = MessageBuffer(
             redis,
             silence_seconds=effective_silence,
@@ -188,6 +195,7 @@ def create_app(
             on_flush=flush_handler,
         )
         app.state.buffer = buffer
+        app.state.handoff = handoff
         app.state.agent = SalesAgentRunner(
             store=store,
             catalog=catalog,
@@ -201,6 +209,7 @@ def create_app(
             buffer=buffer,
             llm=llm,
             settings=settings,
+            sandbox=sandbox,
         )
         app.state.control = ConversationControl(
             store=store,
@@ -258,7 +267,11 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     @app.get("/admin", include_in_schema=False)
-    async def admin_panel() -> FileResponse:
+    @app.get("/clients/{tenant_id}", include_in_schema=False)
+    @app.get("/clients/{tenant_id}/{section}", include_in_schema=False)
+    @app.get("/admin/clients/{tenant_id}", include_in_schema=False)
+    @app.get("/admin/clients/{tenant_id}/{section}", include_in_schema=False)
+    async def admin_panel(tenant_id: str | None = None, section: str | None = None) -> FileResponse:
         if not ADMIN_INDEX.is_file():
             raise HTTPException(status_code=404, detail="painel não encontrado (pasta static/admin ausente)")
         return FileResponse(ADMIN_INDEX, media_type="text/html", headers={"Cache-Control": "no-cache"})

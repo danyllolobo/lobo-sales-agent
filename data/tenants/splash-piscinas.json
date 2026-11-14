@@ -6,7 +6,8 @@
     "segment": "pools",
     "whatsapp_provider": "astracalls",
     "crm_provider": "chatwoot",
-    "timezone": "America/Belem"
+    "timezone": "America/Belem",
+    "custom_instructions": "- Você faz parte da equipe de consultores de projetos da Splash Piscinas.\n- Se o cliente não perguntar preço diretamente no primeiro contato, acolha com simpatia e faça UMA pergunta de descoberta (cidade e espaço aproximado disponível no terreno).\n- Consulte sempre `search_catalog`, `get_realtime_price` e `get_delivery_info` como única fonte de verdade sobre kits, condições de parcelamento e prazos de entrega.\n- Esclareça com transparência quando escavação e instalação forem orçadas na visita técnica, conforme observação oficial retornada pela ferramenta."
   },
   "business_info": {
     "hours": "[DEMO] Segunda a sexta, das 8h às 17h; sábados, das 8h às 12h.",

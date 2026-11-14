@@ -22,8 +22,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.agent.state import AgentIntent, ConversationStage
-from src.core.schemas import Segment
-from src.tools.geo import resolve_neighborhood
+from src.core.schemas import Segment, split_ad_metadata_from_text
+from src.tools.geo import resolve_city_in_text, resolve_neighborhood
 from src.tools.handoff import HandoffReason
 from src.tools.results import ToolResult, normalize_text
 
@@ -186,21 +186,39 @@ _CATALOG_KEYWORDS: tuple[str, ...] = (
     "terapia",
     "psicologo",
     "psicologa",
+    "psiquiatra",
+    "psiquiatria",
+    "consulta psiquiatrica",
+    "laudo psiquiatrico",
     "neuropsicologica",
     "neuropsicologia",
     "avaliacao",
+    "avaliacao psicologica",
+    "psicodiagnostico",
     "tdah",
     "autismo",
     "laudo",
+    "sessao",
+    "sessoes",
+    "quantas sessoes",
+    "protocolo",
+    "devolutiva",
+    "infantil",
+    "reembolso",
+    "convenio",
+    "plano de saude",
     "preco",
     "precos",
     "valor",
     "valores",
+    "qual o valor",
+    "qual valor",
     "quanto custa",
     "orcamento",
     "catalogo",
     "parcela",
     "parcelado",
+    "parcelamento",
     "outros modelos",
     "outro modelo",
     "quais modelos",
@@ -275,8 +293,12 @@ def extract_lead_attributes(
     o motor agnóstico de região. Sem eles, usa apenas um mapa mínimo de cidades legado.
     """
     unquoted = _strip_quoted_header(text)
-    norm = f" {normalize_text(unquoted)} "
+    customer_only_text, embedded_ad = split_ad_metadata_from_text(unquoted)
+    effective_text = customer_only_text or unquoted
+    norm = f" {normalize_text(effective_text)} "
     attrs: dict[str, str] = {}
+    if embedded_ad:
+        attrs["origem_anuncio"] = "meta_ads"
 
     # Cidades (zonas do tenant quando informadas) e bairros (gazetteer do tenant)
     city_map = (
@@ -286,8 +308,12 @@ def extract_lead_attributes(
         if f" {token} " in norm:
             attrs["cidade"] = city_map[token]
             break
+    if "cidade" not in attrs:
+        resolved_city = resolve_city_in_text(effective_text, city_map.values())
+        if resolved_city:
+            attrs["cidade"] = resolved_city
 
-    nb_match = resolve_neighborhood(unquoted, neighborhoods)
+    nb_match = resolve_neighborhood(effective_text, neighborhoods)
     if nb_match is not None:
         neighborhood_label, parent_city = nb_match
         attrs["bairro"] = neighborhood_label
@@ -317,14 +343,32 @@ def extract_lead_attributes(
             attrs["medidas_interesse"] = label
             break
 
-    # Psicologia
-    if segment is Segment.PSYCHOLOGY or any(k in norm for k in (" terapia ", " psicoterapia ", " neuropsicologica ")):
-        if any(k in norm for k in (" infantil ", " crianca ", " filho ", " filha ")):
+    # Idade do paciente/criança (ex.: "5 anos", "8 anos", "14 anos") — extraída EXCLUSIVAMENTE da fala do cliente
+    age_match = re.search(r"\b(\d{1,2})\s*(?:anos?|aninhos?)\b", norm)
+    if age_match:
+        age_val = int(age_match.group(1))
+        if 1 <= age_val <= 99:
+            attrs["idade_paciente"] = f"{age_val} anos"
+            if segment is Segment.PSYCHOLOGY:
+                if age_val <= 12:
+                    attrs.setdefault("publico", "infantil")
+                else:
+                    attrs.setdefault("publico", "adolescente e adulto")
+
+    # Psicologia e Psiquiatria
+    if segment is Segment.PSYCHOLOGY or any(
+        k in norm for k in (" terapia ", " psicoterapia ", " neuropsicologica ", " neuropsicologia ", " psiquiatra ", " psiquiatria ")
+    ):
+        if any(k in norm for k in (" infantil ", " crianca ", " filho ", " filha ", " menino ", " menina ")):
             attrs["publico"] = "infantil"
         elif any(k in norm for k in (" adulto ", " adulta ", " para mim ")):
             attrs["publico"] = "adulto"
-        if any(k in norm for k in (" neuropsicologica ", " neuropsicologia ", " tdah ", " autismo ", " tea ", " laudo ")):
+        if any(k in norm for k in (" psiquiatra ", " psiquiatria ", " consulta psiquiatrica ", " laudo psiquiatrico ")):
+            attrs["modalidade_interesse"] = "psiquiatria"
+        elif any(k in norm for k in (" neuropsicologica ", " neuropsicologia ", " tdah ", " autismo ", " tea ", " laudo ")):
             attrs["modalidade_interesse"] = "avaliação neuropsicológica"
+        elif any(k in norm for k in (" avaliacao psicologica ", " psicodiagnostico ")):
+            attrs["modalidade_interesse"] = "avaliação psicológica"
         elif any(k in norm for k in (" terapia ", " psicoterapia ", " sessao ", " psicologo ", " psicologa ")):
             attrs["modalidade_interesse"] = "psicoterapia"
 
@@ -446,8 +490,17 @@ class JEVGuard:
 
         # 5. Roteamento de estágio comercial
         has_booking = any(k in norm for k in _BOOKING_KEYWORDS)
-        has_catalog = any(f" {k} " in norm or k in norm for k in _CATALOG_KEYWORDS)
-        has_delivery = any(k in norm for k in _DELIVERY_KEYWORDS) or bool(attrs.get("bairro"))
+        has_catalog = any(f" {k} " in norm or k in norm for k in _CATALOG_KEYWORDS) or bool(
+            attrs.get("idade_paciente")
+        )
+        has_delivery = (
+            any(k in norm for k in _DELIVERY_KEYWORDS)
+            or bool(attrs.get("bairro"))
+            or (
+                bool(attrs.get("cidade"))
+                and segment in (Segment.MATTRESS, Segment.RETAIL, Segment.POOLS, Segment.AUTOMOTIVE)
+            )
+        )
         has_biz_info = any(k in norm for k in _BUSINESS_INFO_KEYWORDS)
 
         if has_booking and not has_catalog:

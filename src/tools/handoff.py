@@ -20,7 +20,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import redis.asyncio as aioredis
 from pydantic import BaseModel, Field
@@ -31,6 +31,9 @@ from src.core.schemas import LeadProfile, Segment, TenantId, mask_phone, normali
 from src.crm.base import CRMConnector
 from src.tools.results import ToolResult, ToolStatus
 from src.tools.tenant_data import TenantData, TenantDataStore
+
+if TYPE_CHECKING:
+    from src.core.sandbox import SandboxGuard
 
 logger = logging.getLogger("lobo.handoff")
 
@@ -227,12 +230,74 @@ class HandoffService:
         *,
         pause_hours: float = 24.0,
         clock: Callable[[], datetime] = utcnow,
+        sandbox: SandboxGuard | None = None,
     ) -> None:
         self._store = store
         self._pause = pause_registry
         self._crm_resolver = crm_resolver
         self._pause_hours = pause_hours
         self._clock = clock
+        self._sandbox = sandbox
+        self._confirmations: list[dict[str, Any]] = []
+
+    async def request_internal_confirmation(
+        self,
+        lead: LeadProfile,
+        *,
+        topic: str,
+        question: str,
+        customer_context: str = "",
+    ) -> ToolResult:
+        """Registra uma pendência/consulta interna para a equipe SEM pausar a IA e SEM transferir o atendimento."""
+        tool = "request_internal_confirmation"
+        clean_topic = (topic or "geral").strip()[:120]
+        clean_question = (question or "").strip()[:1000]
+        clean_context = (customer_context or "").strip()[:500]
+        now = self._clock()
+        entry: dict[str, Any] = {
+            "tenant_id": lead.tenant_id,
+            "phone_masked": mask_phone(lead.phone),
+            "lead_name": lead.name or "não informado",
+            "topic": clean_topic,
+            "question": clean_question,
+            "customer_context": clean_context,
+            "created_at": now.isoformat(),
+            "status": "pending",
+        }
+        self._confirmations.append(entry)
+        if len(self._confirmations) > 200:
+            self._confirmations = self._confirmations[-200:]
+        lead.attributes["last_internal_confirmation"] = f"{clean_topic}: {clean_question}"[:200]
+        logger.info(
+            "Confirmação interna registrada (sem pausa da IA) topic=%s %s",
+            clean_topic,
+            lead.log_context(),
+        )
+        return ToolResult.success(
+            tool,
+            lead.tenant_id,
+            {
+                "registered": True,
+                "ai_paused": False,
+                "topic": clean_topic,
+                "question": clean_question,
+                "created_at": now.isoformat(),
+            },
+            instruction=(
+                "Pendência interna registrada para verificação da equipe SEM pausar o atendimento. "
+                "Informe ao cliente com naturalidade que você deixou esse detalhe específico anotado "
+                "para confirmar com a equipe, mas CONTINUE conduzindo o atendimento normalmente no que "
+                "já puder ajudar agora."
+            ),
+        )
+
+    def list_internal_confirmations(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        items = (
+            [c for c in self._confirmations if c.get("tenant_id") == tenant_id]
+            if tenant_id
+            else list(self._confirmations)
+        )
+        return list(reversed(items))
 
     async def trigger_human_handoff(
         self,
@@ -268,9 +333,28 @@ class HandoffService:
             except StateStoreError:
                 errors.append("pause_store")
 
-        # 2) CRM: nota privada + tag + atribuição
+        # 2) CRM: nota privada + tag + atribuição (bloqueado em modo Sandbox)
         crm_synced = False
-        if tenant_data is not None:
+        crm_skipped_reason: str | None = None
+        is_sandbox = bool(
+            lead.is_sandbox
+            or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
+        )
+        if not is_sandbox and self._sandbox is not None:
+            try:
+                is_sandbox = await self._sandbox.is_sandbox_session(lead.tenant_id, lead.phone)
+            except Exception:  # noqa: BLE001
+                is_sandbox = False
+
+        if is_sandbox:
+            lead.is_sandbox = True
+            crm_skipped_reason = "sandbox"
+            logger.info(
+                "Handoff em modo Sandbox: chamada ao CRM suprimida reason=%s %s",
+                reason.value,
+                lead.log_context(),
+            )
+        elif tenant_data is not None:
             try:
                 crm = self._crm_resolver(tenant_data)
                 if crm is None:
@@ -291,21 +375,24 @@ class HandoffService:
 
         log = logger.warning if errors else logger.info
         log(
-            "Handoff humano reason=%s crm_synced=%s errors=%s %s",
-            reason.value, crm_synced, errors, lead.log_context(),
+            "Handoff humano reason=%s crm_synced=%s crm_skipped=%s errors=%s %s",
+            reason.value, crm_synced, crm_skipped_reason, errors, lead.log_context(),
         )
+        result_data: dict[str, Any] = {
+            "customer_message": customer_message,
+            "crm_synced": crm_synced,
+            "ai_paused_until": paused_until.isoformat() if paused_until else None,
+            "errors": errors,
+        }
+        if crm_skipped_reason:
+            result_data["crm_skipped_reason"] = crm_skipped_reason
         return ToolResult(
             tool=tool,
             tenant_id=lead.tenant_id,
             status=ToolStatus.OK,
             requires_human=True,
             reason=reason.value,
-            data={
-                "customer_message": customer_message,
-                "crm_synced": crm_synced,
-                "ai_paused_until": paused_until.isoformat() if paused_until else None,
-                "errors": errors,
-            },
+            data=result_data,
             agent_instruction=(
                 "Envie ao cliente EXATAMENTE o texto de 'customer_message' e encerre o turno. "
                 "A IA está pausada para este contato."

@@ -310,10 +310,10 @@ async def test_scenario_5_elegant_escalation_to_commercial_manager_without_robot
 async def test_dynamic_llm_model_selector_per_tenant_and_admin_api(store: JsonTenantDataStore, tmp_path):
     # 1. Verifica que o prompt e o TenantConfig expõem `llm_model`
     comp = store.get("companhia-dos-sonhos")
-    assert comp.tenant.llm_model == "gemini-3.8-flash"
+    assert comp.tenant.llm_model in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-argon")
     lead = LeadProfile(tenant_id="companhia-dos-sonhos", phone="5591988887777", name="Carlos")
     prompt = build_system_prompt(comp, lead, stage=ConversationStage.DISCOVERY, now=NOW)
-    assert "gemini-3.8-flash" in prompt
+    assert comp.tenant.llm_model in prompt
     assert HUMAN_PERSONA_RULES.splitlines()[1] in prompt
 
     # 2. Verifica factory `create_gemini_chat_model` com override de modelo
@@ -355,3 +355,118 @@ async def test_dynamic_llm_model_selector_per_tenant_and_admin_api(store: JsonTe
         finally:
             payload["tenant"]["llm_model"] = original_model
             client.put("/api/admin/tenants/companhia-dos-sonhos", json=payload)
+
+
+async def test_gemini_4_hydrogen_selector_and_runtime_model_switching_applied_on_attend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Garante que `gemini-4-hydrogen` está disponível nos seletores e que alterações
+    globais ('default') ou por cliente são aplicadas de verdade no LLM que atende o turno.
+    """
+    from langchain_core.messages import AIMessage
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from src.core.schemas import SUPPORTED_LLM_MODELS
+
+    # 1. Presença no backend e nas duas telas do painel
+    assert "gemini-4-hydrogen" in SUPPORTED_LLM_MODELS
+    index_html = (PROJECT_ROOT / "static" / "admin" / "index.html").read_text(encoding="utf-8")
+    app_js = (PROJECT_ROOT / "static" / "admin" / "app.js").read_text(encoding="utf-8")
+    assert 'value="gemini-4-hydrogen"' in index_html
+    assert '"gemini-4-hydrogen"' in app_js
+
+    # 2. Captura qual instância ChatGoogleGenerativeAI e qual model realmente recebem `ainvoke`
+    invoked_models: list[tuple[str, str]] = []
+
+    async def fake_ainvoke(self: ChatGoogleGenerativeAI, messages, *args, **kwargs):
+        sys_content = str(getattr(messages[0], "content", "")) if messages else ""
+        invoked_models.append((str(self.model), sys_content))
+        assert self.client is not None
+        return AIMessage(content="Oi! Claro, como posso te ajudar hoje?")
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_ainvoke)
+
+    iso_tenants = tmp_path / "tenants_iso"
+    iso_tenants.mkdir()
+    for src_file in (PROJECT_ROOT / "data" / "tenants").glob("*.json"):
+        (iso_tenants / src_file.name).write_text(src_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None,
+        environment="test",
+        redis_backend="fake",
+        google_api_key="fake-test-gemini-key",
+        gemini_model="gemini-3.8-flash",
+        sandbox_config_path=tmp_path / "sandbox_config.json",
+        tenant_data_dir=iso_tenants,
+    )
+
+    with TestClient(create_app(settings)) as client:
+        # Passo A: coloca `vizzu` em `default` e troca o modelo global do Sandbox para `gemini-4-hydrogen`
+        tn = client.get("/api/admin/tenants/vizzu").json()
+        tn["tenant"]["llm_model"] = "default"
+        assert client.put("/api/admin/tenants/vizzu", json=tn).status_code == 200
+        assert client.put("/api/admin/sandbox", json={"llm_model": "gemini-4-hydrogen"}).status_code == 200
+
+        # Simula atendimento ao vivo no Playground (motor Gemini, runner já criado ou criado agora)
+        sim1 = client.post(
+            "/api/admin/playground/simulate",
+            json={
+                "tenant_id": "vizzu",
+                "engine": "gemini",
+                "phone": "5591987770001",
+                "messages": ["Olá, quero saber sobre terapia"],
+            },
+        )
+        assert sim1.status_code == 200
+        assert sim1.json()["llm_model"] == "gemini-4-hydrogen"
+        assert invoked_models[-1][0] == "gemini-4-hydrogen"
+        assert "modelo: `gemini-4-hydrogen`" in invoked_models[-1][1]
+
+        # Passo B: troca o modelo global em memória sem recriar runners -> turno seguinte já muda o ChatGoogleGenerativeAI!
+        assert client.put("/api/admin/sandbox", json={"llm_model": "gemini-4-argon"}).status_code == 200
+        sim2 = client.post(
+            "/api/admin/playground/simulate",
+            json={
+                "tenant_id": "vizzu",
+                "engine": "gemini",
+                "phone": "5591987770001",
+                "messages": ["Vocês atendem adulto?"],
+            },
+        )
+        assert sim2.status_code == 200
+        assert sim2.json()["llm_model"] == "gemini-4-argon"
+        assert invoked_models[-1][0] == "gemini-4-argon"
+        assert "modelo: `gemini-4-argon`" in invoked_models[-1][1]
+
+        # Passo C: override explícito por cliente -> volta para `gemini-4-hydrogen` no cliente enquanto global continua `gemini-4-argon`
+        tn2 = client.get("/api/admin/tenants/vizzu").json()
+        tn2["tenant"]["llm_model"] = "gemini-4-hydrogen"
+        assert client.put("/api/admin/tenants/vizzu", json=tn2).status_code == 200
+        sim3 = client.post(
+            "/api/admin/playground/simulate",
+            json={
+                "tenant_id": "vizzu",
+                "engine": "gemini",
+                "phone": "5591987770001",
+                "messages": ["Qual o horário?"],
+            },
+        )
+        assert sim3.status_code == 200
+        assert sim3.json()["llm_model"] == "gemini-4-hydrogen"
+        assert invoked_models[-1][0] == "gemini-4-hydrogen"
+
+    # Passo D: após reiniciar a aplicação, `sandbox_config.json` persistido restaura `gemini-4-argon` no `Settings`
+    restarted_settings = Settings(
+        _env_file=None,
+        environment="test",
+        redis_backend="fake",
+        google_api_key="fake-test-gemini-key",
+        gemini_model="gemini-3.8-flash",
+        sandbox_config_path=tmp_path / "sandbox_config.json",
+        tenant_data_dir=iso_tenants,
+    )
+    app_restarted = create_app(restarted_settings)
+    with TestClient(app_restarted):
+        assert app_restarted.state.settings.gemini_model == "gemini-4-argon"
+

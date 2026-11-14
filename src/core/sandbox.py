@@ -347,14 +347,24 @@ class SandboxGuard:
         return None
 
     @staticmethod
-    def _rewrite(message: IncomingMessage, cleaned: str) -> IncomingMessage:
+    def _rewrite(message: IncomingMessage, cleaned: str, *, is_sandbox: bool = False) -> IncomingMessage:
         new_text = cleaned or EMPTY_TRIGGER_REPLACEMENT
+        updates: dict[str, Any] = {"is_sandbox": is_sandbox}
         if message.text:
-            return message.model_copy(update={"text": new_text})
+            updates["text"] = new_text
+            return message.model_copy(update=updates)
         if message.media and message.media.caption:
             media = message.media.model_copy(update={"caption": cleaned or None})
-            return message.model_copy(update={"media": media})
-        return message
+            updates["media"] = media
+            return message.model_copy(update=updates)
+        return message.model_copy(update=updates)
+
+    async def is_sandbox_session(self, tenant_id: str, phone: str) -> bool:
+        """Indica se o atendimento está sob proteção do Sandbox (trava ativa ou sessão de teste aberta)."""
+        config = await self.get_config()
+        if self.is_active(config):
+            return True
+        return await self.has_session(tenant_id, phone)
 
     # ------------------------------------------------------------------ #
     # Avaliação
@@ -381,7 +391,7 @@ class SandboxGuard:
         keyword, cleaned = self.find_trigger(text, config)
 
         if not active:
-            msg = self._rewrite(message, cleaned) if keyword else message
+            msg = self._rewrite(message, cleaned, is_sandbox=False) if keyword else message
             return SandboxDecision(SandboxAction.ALLOW, "sandbox_disabled", msg)
 
         if keyword:
@@ -391,12 +401,19 @@ class SandboxGuard:
                 config.session_ttl_minutes, tenant_id, mask_phone(phone),
             )
             return SandboxDecision(
-                SandboxAction.ALLOW, "trigger_keyword", self._rewrite(message, cleaned), session_started=True
+                SandboxAction.ALLOW,
+                "trigger_keyword",
+                self._rewrite(message, cleaned, is_sandbox=True),
+                session_started=True,
             )
         if whitelisted:
-            return SandboxDecision(SandboxAction.ALLOW, "allowed_phone", message)
+            return SandboxDecision(
+                SandboxAction.ALLOW, "allowed_phone", message.model_copy(update={"is_sandbox": True})
+            )
         if has_session:
-            return SandboxDecision(SandboxAction.ALLOW, "active_session", message)
+            return SandboxDecision(
+                SandboxAction.ALLOW, "active_session", message.model_copy(update={"is_sandbox": True})
+            )
 
         logger.info("Sandbox: mensagem ignorada (trava ativa) tenant=%s contato=%s", tenant_id, mask_phone(phone))
         return SandboxDecision(SandboxAction.IGNORE, "sandbox_locked")

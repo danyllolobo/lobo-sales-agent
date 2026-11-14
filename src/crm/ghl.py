@@ -18,11 +18,47 @@ import httpx
 from pydantic import SecretStr
 
 from src.core.exceptions import CRMError
-from src.core.schemas import CRMProvider, LeadProfile, StandardTag, validate_human_name
+from src.core.schemas import (
+    CRMProvider,
+    LeadProfile,
+    StandardTag,
+    normalize_phone,
+    validate_human_name,
+)
 from src.crm.base import CRMConnector
 
 GHL_BASE_URL = "https://services.leadconnectorhq.com"
 GHL_API_VERSION = "2021-07-28"
+
+
+def format_e164(phone: str) -> str:
+    """Formata telefone no padrão oficial E.164 com `+` na frente (`+<país><DDD><número>`)."""
+    digits = normalize_phone(phone)
+    return f"+{digits}"
+
+
+def br_phone_e164_variants(phone: str) -> tuple[str, list[str]]:
+    """Gera o telefone canônico E.164 e as variantes de busca (com e sem 9º dígito) para celulares BR.
+
+    Retorna `(canonical_e164, [variant_with_9, variant_without_9])`.
+    Para números brasileiros móveis (`55` + DDD 2 dígitos + 8 ou 9 dígitos iniciados em 6-9),
+    a variante canônica possui sempre 13 dígitos (`+55<DDD>9<8 dígitos>`), seguida da variante
+    legada de 12 dígitos (`+55<DDD><8 dígitos>`) usada pelo WhatsApp/WAHA em contas antigas.
+    """
+    digits = normalize_phone(phone)
+    if digits.startswith("55") and len(digits) in (12, 13):
+        ddd = digits[2:4]
+        subscriber = digits[4:]
+        if len(subscriber) == 8 and subscriber[0] in "6789":
+            with_nine = f"+55{ddd}9{subscriber}"
+            without_nine = f"+55{ddd}{subscriber}"
+            return with_nine, [with_nine, without_nine]
+        if len(subscriber) == 9 and subscriber[0] == "9" and subscriber[1] in "6789":
+            with_nine = f"+55{ddd}{subscriber}"
+            without_nine = f"+55{ddd}{subscriber[1:]}"
+            return with_nine, [with_nine, without_nine]
+    canonical = f"+{digits}"
+    return canonical, [canonical]
 
 
 class GHLConnector(CRMConnector):
@@ -54,10 +90,71 @@ class GHLConnector(CRMConnector):
             "Accept": "application/json",
         }
 
+    async def _find_existing_contact(
+        self, lead: LeadProfile, variants: list[str]
+    ) -> dict[str, Any] | None:
+        """Busca contato existente na API v2 do GHL (`GET /contacts/search/duplicate`) por variantes E.164."""
+        for number in variants:
+            try:
+                resp = await self._request(
+                    "GET",
+                    "/contacts/search/duplicate",
+                    lead=lead,
+                    params={"locationId": self.location_id, "number": number},
+                )
+            except CRMError as exc:
+                if exc.context.get("status_code") == 404:
+                    break
+                raise
+            contact = resp.get("contact") if isinstance(resp, dict) else None
+            if isinstance(contact, dict) and contact.get("id"):
+                return contact
+        return None
+
     async def ensure_contact(self, lead: LeadProfile) -> str:
         if lead.crm_contact_id:
             return lead.crm_contact_id
-        body: dict[str, Any] = {"locationId": self.location_id, "phone": f"+{lead.phone}", "source": self.source}
+        canonical_e164, variants = br_phone_e164_variants(lead.phone)
+        existing = await self._find_existing_contact(lead, variants)
+        if existing is not None:
+            contact_id = str(existing["id"])
+            lead.crm_contact_id = contact_id
+            existing_name = validate_human_name(
+                str(existing.get("firstName") or existing.get("name") or "")
+            )
+            lead_valid_name = validate_human_name(lead.name) if lead.name else None
+            existing_phone = str(existing.get("phone") or "").strip()
+
+            update_body: dict[str, Any] = {}
+            if lead_valid_name and (
+                not existing_name
+                or (
+                    lead.attributes.get("name_confirmed") == "sim"
+                    and existing_name.lower() != lead_valid_name.lower()
+                )
+            ):
+                update_body["firstName"] = lead_valid_name.split()[0]
+                update_body["name"] = lead_valid_name
+            if not existing_phone.startswith("+") or existing_phone != canonical_e164:
+                update_body["phone"] = canonical_e164
+
+            if update_body:
+                update_body.setdefault(
+                    "phone", existing_phone if existing_phone.startswith("+") else canonical_e164
+                )
+                await self._request("PUT", f"/contacts/{contact_id}", lead=lead, json=update_body)
+                if lead_valid_name:
+                    lead.name = lead_valid_name
+            elif existing_name and not lead.name:
+                lead.name = existing_name
+                lead.attributes["name_confirmed"] = "sim"
+            return contact_id
+
+        body: dict[str, Any] = {
+            "locationId": self.location_id,
+            "phone": canonical_e164,
+            "source": self.source,
+        }
         if lead.name:
             body["name"] = lead.name
         resp = await self._request("POST", "/contacts/upsert", lead=lead, json=body)

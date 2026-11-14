@@ -129,6 +129,10 @@ class FollowUpRunIn(BaseModel):
     force: bool = False
 
 
+class FollowUpPauseIn(BaseModel):
+    reason: str | None = Field(default=None, max_length=200)
+
+
 def _mask_secret(secret: str | None) -> str | None:
     if not secret:
         return None
@@ -430,8 +434,8 @@ class PromptLayersIn(BaseModel):
 
 
 class PromptSaveIn(PromptLayersIn):
-    # Confirmação explícita: o painel exige digitar o tenant_id antes de gravar
-    confirm_tenant_id: str = Field(min_length=1, max_length=64)
+    # Confirmação explícita (validada quando enviada)
+    confirm_tenant_id: str | None = Field(default=None, max_length=64)
 
 
 _PREVIEW_PHONE = "5591900000000"
@@ -504,17 +508,30 @@ def _with_layers(tenant: TenantData, playbook_override: str | None, custom_instr
 
 
 def _prompt_state(request: Request, tenant: TenantData) -> dict[str, Any]:
+    st = _state(request)
     lead = LeadProfile(tenant_id=tenant.tenant_id, phone=_PREVIEW_PHONE)
-    compiled = build_system_prompt(tenant, lead, stage=ConversationStage.DISCOVERY)
+    eff_model = (
+        st.settings.gemini_model
+        if (tenant.tenant.llm_model or "").strip() in ("", "default")
+        else tenant.tenant.llm_model
+    )
+    compiled = build_system_prompt(tenant, lead, stage=ConversationStage.DISCOVERY, effective_model=eff_model)
+    eff_playbook = effective_playbook(tenant)
+    custom_instr = tenant.tenant.custom_instructions or ""
+    k_text = kernel_prompt()
     return {
         "tenant_id": tenant.tenant_id,
+        "display_name": tenant.tenant.display_name,
         "segment": tenant.tenant.segment.value,
         "segment_default_playbook": default_segment_playbook(tenant.tenant.segment).replace(
             "{display_name}", tenant.tenant.display_name
         ),
         "playbook_override": tenant.tenant.playbook_override,
         "custom_instructions": tenant.tenant.custom_instructions,
-        "effective_playbook": effective_playbook(tenant),
+        "effective_playbook": eff_playbook,
+        "kernel_chars": len(k_text),
+        "playbook_chars": len(eff_playbook),
+        "custom_chars": len(custom_instr),
         "compiled_preview": compiled,
         "compiled_chars": len(compiled),
         "max_layer_chars": MAX_LAYER_CHARS,
@@ -539,7 +556,7 @@ async def tenant_prompt_preview(request: Request, tenant_id: TenantId, body: Pro
 @router.put("/tenants/{tenant_id}/prompt")
 async def tenant_prompt_save(request: Request, tenant_id: TenantId, body: PromptSaveIn) -> Any:
     current = _tenant_or_404(request, tenant_id)
-    if body.confirm_tenant_id.strip() != tenant_id:
+    if body.confirm_tenant_id is not None and body.confirm_tenant_id.strip() != tenant_id:
         raise HTTPException(
             status_code=422,
             detail=f"Confirmação inválida: digite exatamente '{tenant_id}' para aplicar a alteração do prompt.",
@@ -707,6 +724,62 @@ async def followup_status(request: Request, tenant_id: str | None = None) -> dic
         "queue": queue[:50],
         "skipped_reasons": reasons,
     }
+
+
+@router.get("/tenants/{tenant_id}/followup/board")
+async def tenant_followup_board(request: Request, tenant_id: TenantId) -> dict[str, Any]:
+    """Painel operacional de Follow-up do cliente: KPIs + Kanban por etapa + Tabela de leads (R5.2)."""
+    _tenant_or_404(request, tenant_id)
+    return await _state(request).followup.get_tenant_board(tenant_id)
+
+
+@router.get("/tenants/{tenant_id}/followup/{phone}/history")
+async def tenant_followup_lead_history(request: Request, tenant_id: TenantId, phone: str) -> dict[str, Any]:
+    """Histórico individual de follow-up e conversa de um lead (R5.3)."""
+    _tenant_or_404(request, tenant_id)
+    try:
+        clean_phone = _phone(phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="telefone inválido") from exc
+    return await _state(request).followup.get_lead_followup_detail(tenant_id, clean_phone)
+
+
+@router.post("/tenants/{tenant_id}/followup/{phone}/pause")
+async def tenant_followup_lead_pause(
+    request: Request,
+    tenant_id: TenantId,
+    phone: str,
+    body: FollowUpPauseIn | None = None,
+) -> dict[str, Any]:
+    """Pausa o follow-up individual de um lead (R5.2)."""
+    _tenant_or_404(request, tenant_id)
+    try:
+        clean_phone = _phone(phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="telefone inválido") from exc
+    reason = (body.reason if body and body.reason else "Pausado manualmente pelo painel")
+    return await _state(request).followup.pause_lead_followup(tenant_id, clean_phone, reason=reason)
+
+
+@router.post("/tenants/{tenant_id}/followup/{phone}/resume")
+async def tenant_followup_lead_resume(request: Request, tenant_id: TenantId, phone: str) -> dict[str, Any]:
+    """Retoma o follow-up individual de um lead pausado (R5.2)."""
+    _tenant_or_404(request, tenant_id)
+    try:
+        clean_phone = _phone(phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="telefone inválido") from exc
+    return await _state(request).followup.resume_lead_followup(tenant_id, clean_phone)
+
+
+@router.get("/confirmations")
+async def internal_confirmations_list(request: Request, tenant_id: str | None = None) -> list[dict[str, Any]]:
+    """Lista confirmações internas não-bloqueantes registradas pelos agentes (R2.4)."""
+    st = _state(request)
+    handoff_svc = getattr(st, "handoff", None)
+    if handoff_svc is None:
+        return []
+    return handoff_svc.list_internal_confirmations(tenant_id=tenant_id or None)
 
 
 # --------------------------------------------------------------------------- #

@@ -10,10 +10,17 @@ from src.core.exceptions import ConfigurationError
 from src.core.schemas import CRMProvider
 from src.crm.base import CRMConnector
 from src.crm.chatwoot import ChatwootConnector
-from src.crm.ghl import GHLConnector
+from src.crm.ghl import GHLConnector, br_phone_e164_variants, format_e164
 from src.tools.tenant_data import TenantData
 
-__all__ = ["CRMConnector", "ChatwootConnector", "GHLConnector", "create_crm"]
+__all__ = [
+    "CRMConnector",
+    "ChatwootConnector",
+    "GHLConnector",
+    "br_phone_e164_variants",
+    "create_crm",
+    "format_e164",
+]
 
 
 def create_crm(

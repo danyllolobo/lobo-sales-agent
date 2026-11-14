@@ -996,6 +996,79 @@ async def test_out_of_stock_item_handled_consultatively_without_handoff(
     assert "fábrica" in reply.lower() or "casal" in reply.lower()
 
 
+def test_waha_and_astracalls_webhooks_isolate_ad_metadata_from_customer_text():
+    """Garante que WahaGateway e AstraCallsGateway separam estritamente `message.text`
+    do dicionário `message.ad_metadata` sem poluir a fala do cliente com o texto do criativo."""
+    waha_gw = WahaGateway("https://waha.example.com", "key", default_session="vizzu")
+    waha_payload = {
+        "event": "message",
+        "session": "vizzu",
+        "payload": {
+            "id": "false_5591988887777@c.us_AD1",
+            "timestamp": 1762800000,
+            "from": "5591988887777@c.us",
+            "fromMe": False,
+            "body": "Olá! Gostaria de saber mais sobre Avaliação Neuropsicológica para meu filho(a).",
+            "hasMedia": False,
+            "_data": {
+                "notifyName": "Fátima",
+                "type": "chat",
+                "contextInfo": {
+                    "externalAdReply": {
+                        "title": "Aos 5 anos seu filho tem dificuldade de atenção?",
+                        "body": "Avaliação Neuropsicológica Infantil a partir dos 5 anos.",
+                        "sourceId": "ad_vizzu_5anos",
+                        "sourceUrl": "https://instagram.com/p/vizzu",
+                        "ctwaClid": "ctwa_abc_123",
+                    }
+                },
+            },
+        },
+    }
+    parsed_waha = waha_gw.parse_webhook("vizzu", waha_payload)
+    assert len(parsed_waha.messages) == 1
+    m_waha = parsed_waha.messages[0]
+    assert m_waha.text == "Olá! Gostaria de saber mais sobre Avaliação Neuropsicológica para meu filho(a)."
+    assert "5 anos" not in m_waha.content_for_llm
+    assert m_waha.ad_metadata["ad_id"] == "ad_vizzu_5anos"
+    assert m_waha.ad_metadata["ad_title"] == "Aos 5 anos seu filho tem dificuldade de atenção?"
+    assert m_waha.ad_metadata["ctwa_clid"] == "ctwa_abc_123"
+
+    astra_gw = AstraCallsGateway("https://astra.example.com", "key", default_session="sess-1", client_id="lobo")
+    astra_payload = {
+        "session": "sess-1",
+        "event": "message",
+        "timestamp": 1762800000123,
+        "data": {
+            "id": "3EB0AD2",
+            "chat": "5591988887777@s.whatsapp.net",
+            "sender": "5591988887777@s.whatsapp.net",
+            "fromMe": False,
+            "pushName": "Fátima",
+            "timestamp": 1762800000123,
+            "isGroup": False,
+            "type": "text",
+            "text": "Olá! Gostaria de saber mais sobre Avaliação Neuropsicológica para meu filho(a).",
+            "referral": {
+                "sourceId": "ad_vizzu_5anos",
+                "headline": "Aos 5 anos seu filho tem dificuldade de atenção?",
+                "body": "Avaliação Neuropsicológica Infantil",
+                "ctwaClid": "ctwa_abc_123",
+            },
+            "raw": {},
+        },
+    }
+    parsed_astra = astra_gw.parse_webhook("vizzu", astra_payload)
+    assert len(parsed_astra.messages) == 1
+    m_astra = parsed_astra.messages[0]
+    assert m_astra.text == "Olá! Gostaria de saber mais sobre Avaliação Neuropsicológica para meu filho(a)."
+    assert "5 anos" not in m_astra.content_for_llm
+    assert m_astra.ad_metadata["ad_id"] == "ad_vizzu_5anos"
+    assert m_astra.ad_metadata["ad_title"] == "Aos 5 anos seu filho tem dificuldade de atenção?"
+    assert m_astra.ad_metadata["ctwa_clid"] == "ctwa_abc_123"
+
+
+
 
 
 

@@ -7,6 +7,7 @@ cliente sai daqui, já formatado (`R$ 2.899,00`) e com parcelamento calculado em
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -20,6 +21,7 @@ from src.tools.geo import (
     GeoResolution,
     extract_cep,
     extract_coordinates,
+    resolve_city_in_text,
     resolve_neighborhood,
 )
 from src.tools.results import (
@@ -192,6 +194,70 @@ def _item_fields(item: CatalogItem) -> dict[str, set[str]]:
     }
 
 
+def _extract_query_age(text: str) -> int | None:
+    """Extrai a idade numérica do paciente/criança quando mencionada no texto (ex.: '8 anos', '5 aninhos')."""
+    if not text:
+        return None
+    norm = normalize_text(text)
+    m = re.search(r"\b(\d{1,2})\s*(?:anos?|aninhos?)\b", norm)
+    if m:
+        age = int(m.group(1))
+        if 1 <= age <= 99:
+            return age
+    return None
+
+
+def _item_age_spec(item: CatalogItem) -> str | None:
+    """Retorna a especificação de faixa etária restritiva do item (em `attributes['idade']` ou `attributes['publico']`)."""
+    idade = item.attributes.get("idade")
+    if idade:
+        if normalize_text(idade) in ("todas as idades", "qualquer idade", "livre"):
+            return None
+        return idade
+    publico = item.attributes.get("publico") or ""
+    if "anos" in normalize_text(publico) and normalize_text(publico) not in ("todas as idades",):
+        return publico
+    return None
+
+
+def _match_age_attribute(item_age_str: str | None, query_age: int) -> bool:
+    """Verifica se `query_age` está dentro da faixa etária declarada em `attributes['idade']`."""
+    if not item_age_str:
+        return False
+    norm = normalize_text(item_age_str)
+    # Faixa "6 a 12 anos" ou "6 ate 12 anos"
+    m_range = re.search(r"\b(\d{1,2})\s*(?:a|ate)\s*(\d{1,2})\s*anos?\b", norm)
+    if m_range:
+        low, high = int(m_range.group(1)), int(m_range.group(2))
+        return low <= query_age <= high
+    # "a partir de 13 anos", "acima de 13 anos", "13+ anos"
+    m_min = re.search(r"(?:a partir de|acima de|mais de)\s*(\d{1,2})\s*anos?\b|\b(\d{1,2})\+\s*anos?", norm)
+    if m_min:
+        min_age = int(m_min.group(1) or m_min.group(2))
+        return query_age >= min_age
+    # "ate 5 anos"
+    m_max = re.search(r"\bate\s*(\d{1,2})\s*anos?\b", norm)
+    if m_max:
+        return query_age <= int(m_max.group(1))
+    # Idade exata "5 anos"
+    m_exact = re.search(r"\b(\d{1,2})\s*anos?\b", norm)
+    if m_exact:
+        return query_age == int(m_exact.group(1))
+    return False
+
+
+DISAMBIGUATION_INSTRUCTION = (
+    "ATENÇÃO — MÚLTIPLAS MODALIDADES POR FAIXA ETÁRIA: Existem protocolos diferentes conforme a idade "
+    "(veja `disambiguation_options`). "
+    "1. Se a idade do paciente/criança JÁ foi informada na conversa, apresente APENAS o valor formatado "
+    "(`price_formatted` / `installments_formatted` / `cash_price_formatted`) e os detalhes (`sessões`, `modalidade`) "
+    "do protocolo correspondente à idade informada. "
+    "2. Se a idade AINDA NÃO foi informada, NÃO acione handoff e NÃO escolha um protocolo no escuro: "
+    "cumprimente o cliente com simpatia (usando o nome se já informado), explique que o protocolo varia "
+    "conforme a faixa etária da criança/paciente e pergunte quantos anos ele(a) tem."
+)
+
+
 def score_item(item: CatalogItem, query_terms: set[str], synonyms: dict[str, str]) -> int:
     fields = _item_fields(item)
     strong = _expand(sorted(fields["strong"]), synonyms)
@@ -245,9 +311,18 @@ class CatalogService:
         wanted_category = normalize_text(category) if category else None
         known_sizes = _catalog_sizes(catalog)
         requested_sizes = terms & known_sizes
+        query_age = _extract_query_age(text)
+
+        # Verifica se algum item ativo possui atributo de faixa etária compatível com `query_age`
+        has_any_age_match = False
+        if query_age is not None:
+            has_any_age_match = any(
+                it.active and _match_age_attribute(_item_age_spec(it), query_age)
+                for it in catalog.items
+            )
 
         ranked: list[tuple[int, CatalogItem]] = []
-        if terms or wanted_category:
+        if terms or wanted_category or query_age is not None:
             for item in catalog.items:
                 if not item.active:
                     continue
@@ -258,6 +333,25 @@ class CatalogService:
                     if item_size in known_sizes and item_size not in requested_sizes:
                         continue
                 score = score_item(item, terms, synonyms) if terms else 1
+                item_age = _item_age_spec(item)
+                if query_age is not None and item_age:
+                    if _match_age_attribute(item_age, query_age):
+                        score += 6
+                    elif has_any_age_match:
+                        # Filtra protocolo de outra faixa etária quando existe protocolo exato para a idade informada
+                        continue
+                # Se for Combo Duplo (ex.: Psicologia/Neuro + Psiquiatra) e a busca não pediu combo/duplo
+                # nem combinou avaliação + psiquiatra explicitamente, prioriza o protocolo individual.
+                wants_combo_duplo = bool(terms & {"duplo", "combo"}) or (
+                    bool(terms & {"psiquiatra", "psiquiatria", "psiquiatrica"})
+                    and bool(terms & {"avaliacao", "neuropsicologica", "neuro", "psicologica"})
+                )
+                if (
+                    score > 0
+                    and ("combo duplo" in normalize_text(item.name) or item.item_id.startswith("VZ-COMBO-"))
+                    and not wants_combo_duplo
+                ):
+                    score = max(1, score - 6)
                 if score > 0:
                     ranked.append((score, item))
             # Se o cliente pediu um tamanho específico e existem itens em estoque desse tamanho,
@@ -269,8 +363,10 @@ class CatalogService:
 
         if not ranked:
             # REGRA INVIOLÁVEL: search_catalog NUNCA retorna requires_human=True por falta de match exato.
-            # Faz fallback automático para os 3 carros-chefes (featured=True / em estoque com maior margem/procura).
-            fallback_items = self._select_featured_items(catalog, wanted_category, limit=min(3, limit))
+            # Se a busca continha apenas termos genéricos de preço/consulta ("quanto custa", "qual o valor"),
+            # retorna até `limit` itens ativos para que nenhum protocolo (mesmo featured=False) fique oculto.
+            fallback_limit = max(limit, len(catalog.items)) if not tokens else min(3, limit)
+            fallback_items = self._select_featured_items(catalog, wanted_category, limit=fallback_limit)
             if not fallback_items:
                 return ToolResult(
                     tool=tool,
@@ -292,10 +388,42 @@ class CatalogService:
         has_in_stock = any(item.in_stock for _, item in ranked)
         instruction = PRICE_SHOW_INSTRUCTION if has_in_stock else OUT_OF_STOCK_INSTRUCTION
         results = [self._item_summary(catalog, item, score) for score, item in ranked[:limit]]
+
+        # Detecta quando múltiplos protocolos empatam no topo e exigem qualificação de idade
+        payload_data: dict[str, Any] = {
+            "results": results,
+            "total": len(ranked),
+            "has_in_stock": has_in_stock,
+        }
+        if query_age is None and len(ranked) >= 2 and _item_age_spec(ranked[0][1]) is not None:
+            top_score = ranked[0][0]
+            top_age_items = [
+                it
+                for sc, it in ranked[:limit]
+                if sc == top_score and _item_age_spec(it)
+            ]
+            distinct_ages = {normalize_text(_item_age_spec(it) or "") for it in top_age_items}
+            if len(top_age_items) >= 2 and len(distinct_ages) >= 2:
+                payload_data["disambiguation_needed"] = True
+                payload_data["disambiguation_field"] = "idade"
+                payload_data["disambiguation_options"] = [
+                    {
+                        "item_id": it.item_id,
+                        "name": it.name,
+                        "idade": _item_age_spec(it),
+                        "publico": it.attributes.get("publico"),
+                        "modalidade": it.attributes.get("modalidade"),
+                        "sessoes": it.attributes.get("sessões") or it.attributes.get("sessoes") or it.description,
+                        "price_formatted": format_brl(it.price.amount) if it.price.amount is not None else None,
+                    }
+                    for it in top_age_items
+                ]
+                instruction = f"{DISAMBIGUATION_INSTRUCTION} {instruction}"
+
         return ToolResult.success(
             tool,
             tenant_id,
-            {"results": results, "total": len(ranked), "has_in_stock": has_in_stock},
+            payload_data,
             instruction=instruction,
         )
 
@@ -336,10 +464,16 @@ class CatalogService:
         payload: dict[str, Any] = {
             "item_id": item.item_id,
             "name": item.name,
+            "category": item.category,
+            "description": item.description or None,
+            "attributes": item.attributes or None,
+            "tags": item.tags or None,
             "variant": variant_name,
             "in_stock": in_stock,
+            "price_available": True,
             **self._price_payload(price),
         }
+        payload = {k: v for k, v in payload.items() if v is not None}
         instruction = PRICE_SHOW_INSTRUCTION
         if not in_stock:
             instruction += " O item está SEM ESTOQUE: informe isso e ofereça alternativas do catálogo."
@@ -348,7 +482,7 @@ class CatalogService:
     # -------------------------------------------------------------- entrega
     @staticmethod
     def _zone_for_city(delivery: DeliveryConfig, city: str) -> tuple[DeliveryZone, str] | None:
-        """Zona cuja cidade cadastrada coincide (normalizada) com `city`."""
+        """Zona cuja cidade cadastrada coincide integralmente (normalizada) com `city`."""
         wanted = normalize_text(city)
         parts = wanted.split()
         if len(parts) > 1 and parts[-1] in _UFS:
@@ -367,6 +501,12 @@ class CatalogService:
         for key, original, zone in sorted(candidates, key=lambda x: len(x[0]), reverse=True):
             if key and f" {key} " in norm:
                 return zone, original
+        all_cities = [c for zone in delivery.zones for c in zone.cities]
+        fuzzy_city = resolve_city_in_text(text, all_cities)
+        if fuzzy_city:
+            for zone in delivery.zones:
+                if fuzzy_city in zone.cities:
+                    return zone, fuzzy_city
         return None
 
     @staticmethod
@@ -510,16 +650,21 @@ class CatalogService:
         assert price.amount is not None
         n = price.max_installments
         installment = (price.amount / n).quantize(CENT, rounding=ROUND_HALF_UP)
+        if n > 1:
+            if price.interest_free:
+                installments_formatted: str | None = f"{n}x de {format_brl(installment)} sem juros"
+            else:
+                installments_formatted = f"em até {n}x no cartão com juros da operadora"
+        else:
+            installments_formatted = None
+
         payload: dict[str, Any] = {
             "price": price.amount,
             "price_formatted": format_brl(price.amount),
             "max_installments": n,
-            "installment_value": installment,
-            "installments_formatted": (
-                f"{n}x de {format_brl(installment)}{' sem juros' if price.interest_free else ''}"
-                if n > 1
-                else None
-            ),
+            "interest_free": price.interest_free,
+            "installment_value": installment if price.interest_free else None,
+            "installments_formatted": installments_formatted,
             "cash_price": price.cash_amount,
             "cash_price_formatted": format_brl(price.cash_amount) if price.cash_amount is not None else None,
             "price_note": price.note,
@@ -561,6 +706,7 @@ class CatalogService:
             "description": item.description or None,
             "featured": item.featured,
             "attributes": item.attributes,
+            "tags": item.tags or None,
             "in_stock": item.in_stock,
             "relevance": score,
             "variants": [{"code": v.code, "name": v.name, "in_stock": v.in_stock} for v in item.variants] or None,
