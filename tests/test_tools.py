@@ -195,18 +195,18 @@ async def test_price_found_and_variant(catalog):
 
 
 @pytest.mark.parametrize(
-    ("item", "variant", "status", "reason"),
+    ("item", "variant", "status", "reason", "expected_requires_human"),
     [
-        ("NAO-EXISTE", None, ToolStatus.NOT_FOUND, "item_not_found"),
-        ("ENS-CASAL", "sem-box", ToolStatus.NOT_FOUND, "variant_not_found"),
-        ("CONSULTA", None, ToolStatus.UNAVAILABLE, "price_on_request"),
-        ("VELHO", None, ToolStatus.UNAVAILABLE, "price_outdated"),
+        ("NAO-EXISTE", None, ToolStatus.NOT_FOUND, "item_not_found", False),
+        ("ENS-CASAL", "sem-box", ToolStatus.NOT_FOUND, "variant_not_found", False),
+        ("CONSULTA", None, ToolStatus.UNAVAILABLE, "price_on_request", True),
+        ("VELHO", None, ToolStatus.UNAVAILABLE, "price_outdated", True),
     ],
 )
-async def test_price_never_invented(catalog, item, variant, status, reason):
+async def test_price_never_invented(catalog, item, variant, status, reason, expected_requires_human):
     r = await catalog.get_realtime_price("loja-teste", item, variant)
     assert r.status is status and r.reason == reason
-    assert r.requires_human
+    assert r.requires_human is expected_requires_human
     assert "NÃO informe nenhum valor" in r.agent_instruction
     assert "price" not in (r.data or {})
 

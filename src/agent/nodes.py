@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field
 from src.agent.jev_guard import (
     JEVGuard,
     extract_lead_attributes,
+    record_session_authorized_prices,
     verify_no_unbacked_prices,
 )
 from src.agent.prompts import build_system_prompt
@@ -199,7 +200,7 @@ def _build_context_keywords_from_lead(lead: LeadProfile) -> list[str]:
     """Extrai palavras-chave de contexto já coletadas no `lead.attributes` para enriquecer buscas curtas."""
     attrs = lead.attributes or {}
     kw: list[str] = []
-    for key in ("modalidade_interesse", "publico", "idade_paciente", "tecnologia", "tamanho", "medidas_interesse"):
+    for key in ("modalidade_interesse", "publico", "idade_paciente", "tecnologia", "firmeza", "tamanho", "medidas_interesse"):
         val = (attrs.get(key) or "").strip()
         if val:
             kw.append(val)
@@ -234,7 +235,16 @@ def build_tenant_tools(
         context_kw = _build_context_keywords_from_lead(lead)
         if not query_tokens and context_kw:
             merged_keywords.extend(context_kw)
-        elif lead.attributes.get("idade_paciente") and lead.attributes["idade_paciente"] not in query:
+        else:
+            known_sizes_tok = {"solteiro", "solteirao", "viuva", "casal", "queen", "king"}
+            lead_size = (lead.attributes.get("tamanho") or "").strip().lower()
+            if lead_size and not (set(query_tokens) & known_sizes_tok):
+                merged_keywords.append(lead_size)
+            known_firm_tok = {"firme", "macio", "ortopedico", "mola", "ensacada", "espuma"}
+            lead_firm = (lead.attributes.get("firmeza") or "").strip().lower()
+            if lead_firm and not (set(query_tokens) & known_firm_tok):
+                merged_keywords.append(lead_firm)
+        if lead.attributes.get("idade_paciente") and lead.attributes["idade_paciente"] not in query:
             merged_keywords.append(lead.attributes["idade_paciente"])
         if lead.attributes.get("publico") and lead.attributes["publico"] not in query:
             merged_keywords.append(lead.attributes["publico"])
@@ -599,7 +609,8 @@ class DeterministicSalesChatModel(BaseChatModel):
         attrs = extract_lead_attributes(user_text)
         catalog_triggers = (
             "colchao", "colchoes", "mola", "molas", "ensacada", "ensacadas", "pocket",
-            "espuma", "ortopedico", "casal", "queen", "king", "solteiro",
+            "espuma", "ortopedico", "casal", "queen", "king", "solteirao", "viuva", "solteiro",
+            "firme", "mais firme", "macio", "mais macio", "coluna", "cama box", "base box",
             "piscina", "piscinas", "fibra", "aquecedor",
             "psicoterapia", "terapia", "psicologo", "psicologa",
             "psiquiatria", "psiquiatra", "consulta psiquiatrica", "laudo psiquiatrico",
@@ -678,29 +689,38 @@ class DeterministicSalesChatModel(BaseChatModel):
                     "neuropsicologica",
                     "neuropsicologia",
                     "psicodiagnostico",
+                    "ambulatorio",
                     "geladeira",
                     "travesseiro",
                 )
             )
             ctx_map: dict[str, str] = {}
-            for ctx_key in ("modalidade_interesse", "publico", "idade_paciente"):
-                m_ctx = re.search(rf"\b{ctx_key}=([^,\n\)]+)", sys_text)
+            for ctx_key in ("modalidade_interesse", "publico", "idade_paciente", "tamanho", "tecnologia", "firmeza"):
+                m_ctx = re.search(rf"\b{ctx_key}=([^,\n\)|]+)", sys_text)
                 if m_ctx:
                     ctx_map[ctx_key] = m_ctx.group(1).strip()
             if attrs.get("idade_paciente"):
                 ctx_map["idade_paciente"] = str(attrs["idade_paciente"]).strip()
+            if attrs.get("tamanho"):
+                ctx_map["tamanho"] = str(attrs["tamanho"]).strip()
 
+            size_tokens_in_query = any(
+                s in norm_query for s in ("solteiro", "solteirao", "viuva", "casal", "queen", "king")
+            )
             ctx_parts: list[str] = []
             if not explicit_service:
                 for ctx_key in ("modalidade_interesse", "publico", "idade_paciente"):
                     if ctx_map.get(ctx_key) and ctx_map[ctx_key] not in ctx_parts:
                         ctx_parts.append(ctx_map[ctx_key])
+                if ctx_map.get("tamanho") and not size_tokens_in_query:
+                    ctx_parts.append(ctx_map["tamanho"])
             else:
-                # Se o cliente já nomeou o serviço desejado (ex.: "consulta com psiquiatra"),
-                # NÃO injeta modalidade/público de turnos anteriores; preserva apenas a idade informada.
+                # Se o cliente já nomeou o serviço/produto desejado, preserva apenas idade e tamanho (se faltante).
                 idade_val = ctx_map.get("idade_paciente")
                 if idade_val and "anos" not in norm_query and "aninho" not in norm_query:
                     ctx_parts.append(idade_val)
+                if ctx_map.get("tamanho") and not size_tokens_in_query:
+                    ctx_parts.append(ctx_map["tamanho"])
             if ctx_parts:
                 query_text = f"{' '.join(ctx_parts)} {query_text}".strip()
 
@@ -845,46 +865,41 @@ class DeterministicSalesChatModel(BaseChatModel):
                 )
             if any(u in norm for u in ("unimed", "plano", "convenio", "particular")):
                 return (
-                    "Compreendo perfeitamente! 😊 Como nossos atendimentos aqui na *Vizzu Psicologia* são realizados "
-                    "na modalidade *particular* (com emissão de recibo para reembolso), torço para que consiga o "
-                    "especialista pela Unimed! Se precisar de nós no futuro, estaremos de portas abertas. "
-                    "Um abraço carinhoso!"
+                    "Entendi! 😊 Como nossos atendimentos aqui na *Vizzu Psicologia* são particulares "
+                    "(com emissão de recibo para reembolso), torço para que consiga o especialista pela Unimed! "
+                    "Se precisar de nós no futuro, estaremos de portas abertas. Um abraço carinhoso!"
                 )
             return (
-                "Perfeito, agradeço muito o seu contato! 😊 Vou encerrar nosso atendimento por aqui para não te "
-                "incomodar, e se precisar de algo no futuro estaremos sempre à disposição. Um abraço!"
+                "Certo, agradeço muito o seu contato! 😊 Vou encerrar nosso atendimento por aqui para não te "
+                "incomodar, e se precisar de algo no futuro pode chamar. Um abraço!"
             )
 
         # 1. Quebra de Objeção de Preço ("Achei caro") — SDR/Closer Consultivo Master
         if self._is_price_objection(norm):
             if "segmento: `psychology`" in sys_text:
                 return (
-                    "Te entendo! 😊 Cuidar da saúde emocional é um investimento "
-                    "direto na sua qualidade de vida e bem-estar.\n\n"
-                    "Aqui na Vizzu, contamos com especialistas dedicados, **emissão de recibo para reembolso "
-                    "no plano de saúde** e a opção do **pacote mensal**, que reduz o valor por sessão com parcelamento "
-                    "facilitado. Prefere que eu te explique como funciona o pacote mensal ou o reembolso?"
+                    "Te entendo! 😊 Cuidar da saúde emocional faz toda diferença no dia a dia.\n\n"
+                    "Aqui na Vizzu, a gente emite *recibo para reembolso no plano de saúde* e também tem o *pacote mensal*, "
+                    "que reduz o valor por sessão e dá para parcelar no cartão. Prefere que eu te explique como funciona "
+                    "o pacote mensal ou o reembolso?"
                 )
             if "segmento: `pools`" in sys_text:
                 return (
-                    "Te entendo! 😊 Uma piscina de fibra da Splash é um patrimônio com **alta durabilidade**, "
-                    "**5 anos de garantia estrutural**, valorização do seu imóvel e lazer para toda a família.\n\n"
-                    "Contamos também com **entrega grátis** na Região Metropolitana e parcelamento facilitado em até "
-                    "**10x sem juros** (ou em até 12x no cartão). Quer que eu simule uma condição parcelada que fique "
-                    "confortável no seu planejamento?"
+                    "Te entendo! 😊 Uma piscina de fibra da Splash dura muitos anos, tem *5 anos de garantia estrutural* "
+                    "e valoriza o imóvel para toda a família.\n\n"
+                    "Aqui na Região Metropolitana você tem *entrega grátis* e parcelamento em até *10x sem juros* "
+                    "(ou em até 12x no cartão). Quer que eu simule uma parcela que caiba melhor no seu orçamento?"
                 )
             return (
-                "Te entendo! 😊 Um colchão de qualidade faz diferença todo dia na "
-                "**saúde da sua coluna** e no seu descanso, com **alta durabilidade** para muitos anos de uso e "
-                "**3 anos de garantia de fábrica**.\n\n"
-                "Para caber tranquilo no orçamento, você conta com **entrega grátis** na Região Metropolitana "
-                "e parcelamento em até **10x sem juros** no cartão (ou desconto especial à vista no PIX). "
-                "Prefere aproveitar o parcelamento em **10x sem juros** ou quer conhecer também nossa linha de espuma "
-                "de alta densidade com excelente custo-benefício?"
+                "Te entendo! 😊 Um colchão bom faz diferença todo dia na *saúde da sua coluna* e no seu descanso, "
+                "com durabilidade de anos sem afundar e *3 anos de garantia de fábrica*.\n\n"
+                "Pra ficar mais leve no bolso, temos *entrega grátis* na Região Metropolitana e parcelamento em até "
+                "*10x sem juros* no cartão (ou desconto no Pix à vista). Prefere aproveitar em *10x sem juros* ou quer "
+                "ver também nossa linha de espuma com ótimo custo-benefício?"
             )
 
         # 2. Reconhecimento de Lead Recorrente ("returning_contact=sim")
-        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*(.+?)\.$", sys_text)
+        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*([^.\n]+)\.", sys_text)
         lead_name = lead_name_match.group(1).strip() if lead_name_match else ""
         if lead_name.lower() in ("não informado", "nao informado", "lead playground"):
             lead_name = ""
@@ -920,10 +935,10 @@ class DeterministicSalesChatModel(BaseChatModel):
                     "Você fala de qual *cidade* e já tem uma ideia do *tamanho de piscina* que cabe no seu terreno (ex.: 6x3m, 7x3,5m ou 8x4m)?"
                 )
             return (
-                f"Opa{f', {lead_name}' if lead_name else ''}! Tudo bom? Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊 "
-                "Show de bola, nossa loja aqui na *Av. Tavares Bastos, 1246F (Marambaia)* tem um showroom incrível para você testar!\n\n"
-                "Para eu já separar as melhores opções para quando você chegar: qual *medida* você precisa "
-                "(solteiro, casal, queen ou king) e você busca algo mais *firme para a coluna* ou mais *macio com molas ensacadas*?"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊 "
+                "Nossa loja fica na *Av. Tavares Bastos, 1246F (Marambaia)* com vários modelos montados pra você deitar e testar!\n\n"
+                "Pra eu já separar as opções certas quando você chegar: qual medida você precisa "
+                "(solteiro, casal, queen ou king) e prefere algo mais firme pra coluna ou mais macio de molas ensacadas?"
             )
 
         if is_returning:
@@ -938,55 +953,51 @@ class DeterministicSalesChatModel(BaseChatModel):
         if has_ad_context:
             if "segmento: `psychology`" in sys_text:
                 return (
-                    f"Olá{f', {lead_name}' if lead_name else ''}, tudo bem? Seja muito bem-vindo(a) à Vizzu Psicologia! 😊 "
-                    f"Vai ser um enorme prazer te atender!{ask_name_clause}\n\n"
-                    "Para eu te direcionar ao especialista ideal: o atendimento seria para *você (adulto)* "
-                    "ou para *criança/adolescente (qual a idade)*? E você busca *psicoterapia* ou *avaliação neuropsicológica*?"
+                    f"Oi{f', {lead_name}' if lead_name else ''}, tudo bem? Seja muito bem-vindo(a) à Vizzu Psicologia! 😊{ask_name_clause}\n\n"
+                    "Pra eu te direcionar certinho: o atendimento seria pra você (adulto) "
+                    "ou pra criança/adolescente (qual a idade)? E você busca psicoterapia ou avaliação neuropsicológica?"
                 )
             if "segmento: `pools`" in sys_text:
                 return (
-                    f"Opa{f', {lead_name}' if lead_name else ''}, tudo bom? Seja muito bem-vindo(a) à Splash Piscinas! 🏊‍♂️ "
-                    f"Show de bola, vai ser um enorme prazer te atender!{ask_name_clause}\n\n"
-                    "Para eu preparar as melhores opções: de qual *cidade* você fala e qual é o *espaço aproximado* disponível no seu terreno?"
+                    f"Oi{f', {lead_name}' if lead_name else ''}, tudo bem? Seja muito bem-vindo(a) à Splash Piscinas! 🏊‍♂️{ask_name_clause}\n\n"
+                    "Pra eu preparar as melhores opções: de qual cidade você fala e qual o espaço aproximado disponível no terreno?"
                 )
             return (
-                f"Opa{f', {lead_name}' if lead_name else ''}! Tudo bom? Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊 "
-                f"Show de bola, temos vários modelos a pronta-entrega aqui na nossa loja da *Tavares Bastos (Marambaia)*!{ask_name_clause}\n\n"
-                "Para eu separar as melhores opções para você: qual *medida* você procura (solteiro, casal, queen ou king) "
-                "e você prefere um colchão mais *firme para a coluna* ou mais *macio com molas ensacadas*?"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊 "
+                f"Temos vários modelos a pronta-entrega aqui na loja da *Tavares Bastos (Marambaia)*!{ask_name_clause}\n\n"
+                "Pra eu te indicar sem erro: qual medida você procura e você prefere um colchão mais firme pra coluna "
+                "ou mais macio de molas ensacadas?"
             )
 
         if "segmento: `psychology`" in sys_text:
             if any(k in norm for k in ("plano de saude", "convenio", "reembolso", "recibo", "particular")):
                 return (
-                    f"Olá{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a) à Vizzu Psicologia. 😊{ask_name_clause}\n\n"
-                    "Nossos atendimentos são realizados na modalidade *particular* e emitimos *recibo* para que você "
-                    "possa solicitar o *reembolso* diretamente junto ao seu plano de saúde, conforme as regras do seu convênio.\n\n"
-                    "Você busca atendimento para *adulto ou infantil (criança)*? E seria para *psicoterapia* ou *avaliação neuropsicológica*?"
+                    f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                    "Nossos atendimentos são particulares e emitimos recibo detalhado pra você pedir reembolso no seu plano de saúde.\n\n"
+                    "Você busca atendimento pra adulto ou infantil (criança)? E seria pra psicoterapia ou avaliação neuropsicológica?"
                 )
             return (
-                f"Olá! Seja muito bem-vindo(a) à Vizzu Psicologia. 😊{ask_name_clause}\n\n"
-                "Para eu te direcionar da melhor forma: você busca atendimento para *adulto ou infantil (criança)*? "
-                "E seria para *psicoterapia regular* ou *avaliação neuropsicológica*?"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                "Pra eu te direcionar da melhor forma: você busca atendimento pra adulto ou infantil (criança)? "
+                "E seria pra psicoterapia ou avaliação neuropsicológica?"
             )
         if "segmento: `pools`" in sys_text:
             return (
-                f"Olá! Tudo bem? Seja bem-vindo(a) à Splash Piscinas! 🏊‍♂️{ask_name_clause}\n\n"
-                "Para eu preparar seu orçamento: de qual *cidade* você fala e qual é o *espaço aproximado* "
-                "disponível no terreno? Se puder enviar uma foto da área, também ajuda bastante!"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                "Pra eu preparar seu orçamento: de qual cidade você fala e qual é o espaço aproximado "
+                "disponível no terreno? Se puder mandar foto da área, ajuda bastante!"
             )
         if "segmento: `generic`" in sys_text:
-            name_match = re.search(r"empresa \*\*(.+?)\*\*", sys_text)
+            name_match = re.search(r"empresa \*+([^*]+?)\*+", sys_text)
             company = name_match.group(1) if name_match else "nossa empresa"
             return (
-                f"Olá! Tudo bem? Seja muito bem-vindo(a) à *{company}*! 😊{ask_name_clause}\n\n"
-                "Me conta um pouco sobre o seu negócio: qual é o seu *segmento* e qual é o principal "
-                "*desafio comercial* hoje (gerar mais clientes, atender mais rápido no WhatsApp ou organizar o funil)?"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                f"Aqui na {company}, me conta um pouco sobre o seu negócio: qual é o segmento e qual é o principal "
+                "objetivo comercial hoje?"
             )
         return (
-            f"Olá, boa tarde! Seja muito bem-vindo(a)! 😊{ask_name_clause}\n\n"
-            "Para eu te indicar o colchão ideal: qual *tamanho* você procura (solteiro, casal, queen ou king) "
-            "e você prefere um modelo mais *firme* para a coluna ou com *molas ensacadas* e pillow top?"
+            f"Oi{f', {lead_name}' if lead_name else ''}! 😊{ask_name_clause}\n\n"
+            "Me conta, você tá procurando colchão pra qual medida ou já tem algum modelo em mente?"
         )
 
     def _synthesize_from_tools(
@@ -1038,7 +1049,7 @@ class DeterministicSalesChatModel(BaseChatModel):
                     )
 
         norm = f" {normalize_text(user_text)} "
-        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*(.+?)\.$", sys_text)
+        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*([^.\n]+)\.", sys_text)
         lead_name = lead_name_match.group(1).strip() if lead_name_match else ""
         if lead_name.lower() in ("não informado", "nao informado", "lead playground"):
             lead_name = ""
@@ -1059,54 +1070,100 @@ class DeterministicSalesChatModel(BaseChatModel):
         if already_greeted:
             if lead_name and any(k in norm for k in ("me chamo", "meu nome", "sou a ", "sou o ")):
                 greeting = f"Prazer, {lead_name}! 😊"
-            elif lead_name:
-                greeting = f"Perfeito, {lead_name}! 😊"
             else:
-                greeting = "Claro! 😊"
+                greeting = ""
         elif has_ad_context:
             ask_name_ad = "" if lead_name else " Como posso te chamar?"
             if "segmento: `mattress`" in sys_text:
                 greeting = (
-                    f"Opa{f', {lead_name}' if lead_name else ''}! Tudo bom? Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊 "
-                    f"Show de bola, temos vários modelos a pronta-entrega aqui na nossa loja da *Tavares Bastos (Marambaia)*!{ask_name_ad}"
+                    f"Oi{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊 "
+                    f"Temos várias opções a pronta-entrega aqui na loja da *Tavares Bastos (Marambaia)*!{ask_name_ad}"
                 )
             else:
                 greeting = (
-                    f"Opa{f', {lead_name}' if lead_name else ''}! Tudo bom? Seja muito bem-vindo(a)! 😊 "
-                    f"Show de bola, vai ser um enorme prazer te atender!{ask_name_ad}"
+                    f"Oi{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a)! 😊{ask_name_ad}"
                 )
         elif is_returning and lead_name:
             greeting = f"Oi, {lead_name}! Que bom falar com você de novo! 😊"
         elif not lead_name:
-            greeting = "Olá, boa tarde! Tudo bem? 😊 Como posso te chamar?"
+            greeting = "Oi, tudo bem? 😊 Como posso te chamar?"
         else:
-            greeting = f"Olá, {lead_name}! Tudo bem? 😊"
+            greeting = f"Oi, {lead_name}! Tudo bem? 😊"
 
-        parts: list[str] = [greeting]
+        parts: list[str] = [greeting] if greeting else []
         presented_featured_highlights = False
+        is_featured_fallback = False
         closing_question: str | None = None
+
+        has_style_pref = any(
+            k in norm
+            for k in (
+                "firme",
+                "mais firme",
+                "extra firme",
+                "ortopedico",
+                "macio",
+                "mais macio",
+                "mola",
+                "molas",
+                "ensacada",
+                "pocket",
+                "espuma",
+                "coluna",
+                "com box",
+                "base box",
+                "cama box",
+                "conjunto",
+            )
+        ) or (
+            ("tecnologia=" in sys_text and "tecnologia=nao" not in sys_text)
+            or ("firmeza=" in sys_text)
+        )
+        asked_models_list = any(
+            k in norm
+            for k in (
+                "outros modelos",
+                "outro modelo",
+                "quais modelos",
+                "modelos",
+                "quais as opcoes",
+                "quais opcoes",
+                "o que voces tem",
+            )
+        )
+        asked_price_or_models = self._has_explicit_price_question(norm) or asked_models_list
+        has_delivery_in_turn = any(p.get("tool") == "get_delivery_info" for p in payloads)
 
         for p in payloads:
             tool_name = p.get("tool")
             data = p.get("data") or {}
             if tool_name == "search_catalog" and p.get("status") == "ok":
+                if data.get("requested_size_unavailable"):
+                    req_sz = str(data["requested_size_unavailable"])
+                    if req_sz == "solteirao":
+                        parts.append(
+                            "Solteirão (0,96x2,03) eu tô sem pronta-entrega hoje aqui na loja, "
+                            "e o solteiro padrão também acabou de sair."
+                        )
+                        closing_question = (
+                            "Se fizer questão do solteirão eu vejo o prazo de fábrica pra ti, mas me diz: "
+                            "precisa ser essa medida mesmo ou um casal já caberia aí no espaço?"
+                        )
+                    else:
+                        lbl = data.get("requested_size_label") or req_sz
+                        parts.append(f"Na medida {lbl} eu tô sem pronta-entrega hoje aqui na loja.")
+                        closing_question = (
+                            "Quer que eu veja o prazo de encomenda na fábrica ou prefere ver as opções "
+                            "a pronta-entrega no tamanho casal?"
+                        )
+                    continue
+
                 raw_results = data.get("results") or []
                 in_stock_only = [r for r in raw_results if r.get("in_stock", True)]
                 results = in_stock_only if in_stock_only else raw_results
                 is_featured_fallback = bool(data.get("featured_fallback"))
                 disambiguation_needed = bool(data.get("disambiguation_needed"))
-                is_multi_highlight = is_featured_fallback or any(
-                    k in norm
-                    for k in (
-                        "outros modelos",
-                        "outro modelo",
-                        "quais modelos",
-                        "modelos",
-                        "quais as opcoes",
-                        "quais opcoes",
-                        "o que voces tem",
-                    )
-                )
+                is_multi_highlight = is_featured_fallback or asked_models_list
                 if disambiguation_needed and not is_multi_highlight:
                     asked_price = self._has_explicit_price_question(norm)
                     options = data.get("disambiguation_options") or []
@@ -1120,40 +1177,55 @@ class DeterministicSalesChatModel(BaseChatModel):
                     )
                     if asked_price:
                         parts.append(
-                            f"A *{service_label}* possui protocolos específicos conforme a idade ({ages_str}), "
-                            "incluindo aplicação de testes padronizados, sessão devolutiva e emissão de laudo técnico detalhado."
+                            f"A {service_label} tem protocolos conforme a idade ({ages_str}), "
+                            "com testes padronizados, devolutiva e laudo."
                         )
                         if "infantil" in norm or "publico=infantil" in sys_text or "filho" in norm or "filha" in norm:
-                            closing_question = (
-                                "Quantos anos o seu filho(a) tem para eu te passar o protocolo e o valor certinho?"
-                            )
+                            closing_question = "Quantos anos o seu filho(a) tem pra eu te passar o valor certinho?"
                         else:
-                            closing_question = (
-                                "Para quem seria a avaliação e qual é a idade do paciente para eu te informar o protocolo e o valor exato?"
-                            )
+                            closing_question = "Para quem seria a avaliação e qual a idade pra eu te passar o valor exato?"
                     else:
-                        # Caso B (TAREFA 5): Abordagem aberta sem perguntar preço -> acolhe em 1 linha, ZERO preços/sessões/parcelas, e faz 1 pergunta de descoberta
+                        # Caso B (TAREFA 5): Abordagem aberta sem perguntar preço -> acolhe em 1 linha e faz 1 pergunta de descoberta
                         parts.append(
-                            f"A *{service_label}* investiga com todo cuidado o desenvolvimento emocional, cognitivo, "
-                            "atenção e aprendizagem de forma personalizada para cada fase."
+                            f"A {service_label} avalia atenção, aprendizagem e desenvolvimento emocional de forma personalizada."
                         )
                         if "infantil" in norm or "publico=infantil" in sys_text or "filho" in norm or "filha" in norm:
                             closing_question = "Quantos aninhos tem o seu filho(a)?"
                         else:
-                            closing_question = "Para quem seria a avaliação e qual é a idade do paciente?"
+                            closing_question = "Para quem seria a avaliação e qual é a idade?"
                     if not lead_name and "como posso te chamar" not in greeting.lower():
                         closing_question += " A propósito, como posso te chamar?"
+                elif (
+                    "segmento: `mattress`" in sys_text
+                    and not is_featured_fallback
+                    and not disambiguation_needed
+                    and in_stock_only
+                    and not asked_price_or_models
+                    and not has_style_pref
+                    and not has_delivery_in_turn
+                ):
+                    # Descoberta consultiva ANTES de despejar preços quando o cliente citou só a medida (ex.: "Pode ser o king")
+                    size_raw = str((in_stock_only[0].get("attributes") or {}).get("tamanho") or "").strip()
+                    size_lbl = size_raw.capitalize() if size_raw else ""
+                    parts.append(
+                        f"No {size_lbl} a gente tem opção a pronta-entrega sim!"
+                        if size_lbl
+                        else "A gente tem opção a pronta-entrega sim!"
+                    )
+                    closing_question = (
+                        "Pra eu te indicar o modelo certo sem erro, você prefere um colchão mais firme pra coluna "
+                        "ou mais macio de molas ensacadas (só o colchão ou conjunto com a base box)?"
+                    )
                 elif results and is_multi_highlight and len(results) >= 2:
                     presented_featured_highlights = True
-                    parts.append("Separei as principais opções a pronta-entrega aqui da loja:")
+                    parts.append("Separei os principais modelos a pronta-entrega aqui da loja:")
                     highlights: list[str] = []
                     for item in results[:3]:
                         i_name = item.get("name", "Produto")
-                        i_id = item.get("item_id", "")
-                        i_desc = item.get("description") or "Conforto e alta durabilidade para o seu descanso."
+                        i_desc = item.get("description") or "Modelo a pronta-entrega na loja."
                         i_attrs = item.get("attributes") or {}
                         i_medidas = i_attrs.get("medidas")
-                        header_line = f"✅ *{i_name}* (`{i_id}`)"
+                        header_line = f"✅ *{i_name}*"
                         if i_medidas:
                             header_line += f" ({i_medidas})"
                         card_lines = [header_line, i_desc]
@@ -1164,18 +1236,44 @@ class DeterministicSalesChatModel(BaseChatModel):
                             price_line = f"💰 *{p_fmt}*"
                             if inst_fmt:
                                 if str(inst_fmt).lower().startswith("em até"):
-                                    price_line += f" (*{inst_fmt}*)"
+                                    price_line += f" ({inst_fmt})"
                                 else:
-                                    price_line += f" em até *{inst_fmt}*"
+                                    price_line += f" em até {inst_fmt}"
                             if cash_fmt:
-                                price_line += f" (ou *{cash_fmt}* à vista)"
+                                price_line += f" (ou {cash_fmt} à vista)"
                             card_lines.append(price_line)
                         highlights.append("\n".join(card_lines))
                     parts.append("\n\n".join(highlights))
                 elif results:
                     top = results[0]
+                    if len(results) > 1 and has_style_pref:
+                        if any(k in norm for k in ("firme", "ortopedico", "espuma", "d45", "d33")):
+                            matched = next(
+                                (
+                                    r
+                                    for r in results
+                                    if normalize_text(str((r.get("attributes") or {}).get("firmeza") or ""))
+                                    in ("firme", "extra firme")
+                                    or "ortoped" in normalize_text(str(r.get("name") or ""))
+                                ),
+                                None,
+                            )
+                            if matched:
+                                top = matched
+                        elif any(k in norm for k in ("macio", "mola", "molas", "ensacada", "pocket")):
+                            matched = next(
+                                (
+                                    r
+                                    for r in results
+                                    if "mola" in str((r.get("attributes") or {}).get("tecnologia") or "").lower()
+                                    or "mola" in str(r.get("name") or "").lower()
+                                ),
+                                None,
+                            )
+                            if matched:
+                                top = matched
+
                     name = top.get("name", "Produto")
-                    item_id = top.get("item_id", "")
                     attrs = top.get("attributes") or {}
                     medidas = attrs.get("medidas")
                     firmeza = attrs.get("firmeza")
@@ -1200,9 +1298,9 @@ class DeterministicSalesChatModel(BaseChatModel):
                         )
                     )
                     if in_stock:
-                        header = f"Temos o *{name}* (`{item_id}`)"
+                        header = f"O *{name}*" if "segmento: `mattress`" in sys_text else f"Temos o *{name}*"
                     else:
-                        header = f"No tamanho solicitado, o *{name}* (`{item_id}`)"
+                        header = f"O *{name}*"
                     if details:
                         header += f" ({details})"
                     if top.get("price_available"):
@@ -1212,27 +1310,33 @@ class DeterministicSalesChatModel(BaseChatModel):
                         price_line = f"sai por *{price_fmt}*"
                         if inst_fmt:
                             if str(inst_fmt).lower().startswith("em até"):
-                                price_line += f" (*{inst_fmt}*)"
+                                price_line += f" ({inst_fmt})"
                             else:
-                                price_line += f" (em até *{inst_fmt}*)"
+                                price_line += f" em até {inst_fmt}"
                         if cash_fmt:
-                            price_line += f" ou *{cash_fmt}* à vista"
+                            price_line += f" (ou {cash_fmt} à vista)"
                         if not in_stock:
                             parts.append(
-                                f"{header} {price_line}, mas no momento este modelo está temporariamente esgotado para pronta-entrega na loja física."
+                                f"{header} {price_line}, mas hoje esse modelo tá sem estoque pra pronta-entrega aqui na loja."
                             )
                         else:
-                            parts.append(f"{header} {price_line}.")
+                            fact_line = ""
+                            if "segmento: `mattress`" in sys_text:
+                                if "firme" in str(firmeza or "").lower() or "ortoped" in name.lower():
+                                    fact_line = " Ele tem espuma firme pra coluna e 3 anos de garantia de fábrica."
+                                elif "mola" in str(attrs.get("tecnologia") or "").lower():
+                                    fact_line = " As molas ensacadas não balançam quando a outra pessoa se mexe e tem 3 anos de garantia de fábrica."
+                            parts.append(f"{header} {price_line}.{fact_line}")
                         variants_list = [
                             v.get("name") for v in (top.get("variants") or []) if v.get("in_stock", True) and v.get("name")
                         ]
                         if variants_list:
-                            parts.append(f"📋 *Opções disponíveis:* {', '.join(variants_list)}.")
+                            parts.append(f"Também tem na opção: {', '.join(variants_list)}.")
                         if top.get("price_note"):
-                            parts.append(f"📌 *Observação:* {top['price_note']}")
+                            parts.append(f"Obs: {top['price_note']}")
                     else:
                         parts.append(
-                            f"{header}. O valor deste item depende de avaliação personalizada com nossa equipe."
+                            f"{header}. Esse modelo tem valor sob medida com nossa equipe."
                         )
 
             elif tool_name == "get_realtime_price" and p.get("status") == "ok":
@@ -1242,13 +1346,13 @@ class DeterministicSalesChatModel(BaseChatModel):
                 price_fmt = data.get("price_formatted")
                 inst_fmt = data.get("installments_formatted")
                 cash_fmt = data.get("cash_price_formatted")
-                line = f"O valor do *{label}* é *{price_fmt}*"
+                line = f"O *{label}* sai por *{price_fmt}*"
                 if inst_fmt:
                     line += f" ({inst_fmt})"
                 if cash_fmt:
-                    line += f" ou *{cash_fmt}* à vista"
+                    line += f" ou {cash_fmt} à vista"
                 if not data.get("in_stock", True):
-                    line += " *(atualmente sem estoque para pronta-entrega)*"
+                    line += " (hoje sem estoque pra pronta-entrega)"
                 parts.append(f"{line}.")
 
             elif tool_name == "get_delivery_info" and p.get("status") == "ok":
@@ -1259,12 +1363,12 @@ class DeterministicSalesChatModel(BaseChatModel):
                 notes = data.get("notes")
                 store_ref = str(data.get("store_reference") or "").replace("[DEMO]", "").strip()
                 if neighborhood:
-                    deliv_line = f"🚚 Entregamos no *{neighborhood}* sim, com frete *{fee_fmt}* e prazo de *{lead_fmt}*!"
+                    deliv_line = f"🚚 Entregamos no *{neighborhood}* com frete *{fee_fmt}* e prazo de *{lead_fmt}*!"
                     if store_ref:
-                        deliv_line += f" E se preferir ver de perto, nossa loja fica na *{store_ref}*."
+                        deliv_line += f" Se preferir testar de perto, nossa loja fica na {store_ref}."
                 else:
                     deliv_line = (
-                        f"🚚 *Entrega em {city}:* frete *{fee_fmt}*, com prazo de *{lead_fmt}*."
+                        f"🚚 Entrega em {city}: frete {fee_fmt}, prazo de {lead_fmt}."
                     )
                     if notes:
                         deliv_line += f" ({notes})"
@@ -1276,17 +1380,17 @@ class DeterministicSalesChatModel(BaseChatModel):
                 line = f"Hoje a nossa entrega padrão atende {served}, e {resolved} fica fora dessa rota."
                 if data.get("pickup_available") and data.get("store_location"):
                     store_loc = str(data["store_location"]).replace("[DEMO]", "").strip()
-                    line += f" Você pode retirar com a gente na *{store_loc}*."
+                    line += f" Você pode retirar com a gente na {store_loc}."
                 parts.append(line)
-                closing_question = "Prefere retirar na loja ou quer que eu verifique uma entrega especial para você?"
+                closing_question = "Prefere retirar na loja ou quer que eu veja o frete especial pra você?"
 
             elif tool_name == "get_delivery_info" and p.get("reason") == "location_unresolved":
-                closing_question = "Me diz a cidade (ou o CEP) para eu confirmar o frete e o prazo certinho?"
+                closing_question = "Me diz a cidade ou o CEP pra eu confirmar o frete e o prazo?"
 
             elif tool_name == "get_business_info" and p.get("status") == "ok":
-                content = data.get("content")
+                content = str(data.get("content") or "").replace("[DEMO]", "").strip()
                 if content:
-                    parts.append(f"ℹ️ {content}")
+                    parts.append(content)
 
             elif tool_name == "check_available_slots" and p.get("status") == "ok":
                 service_name = (data.get("service") or {}).get("name", "atendimento")
@@ -1294,42 +1398,42 @@ class DeterministicSalesChatModel(BaseChatModel):
                 if len(suggestions) >= 2:
                     s1, s2 = suggestions[0]["label"], suggestions[1]["label"]
                     parts.append(
-                        f"📅 Para *{service_name}*, tenho estas 2 opções de horário disponíveis:\n"
-                        f"1️⃣ *{s1}*\n"
-                        f"2️⃣ *{s2}*\n"
-                        f"Qual desses horários fica melhor para você?"
+                        f"📅 Pra *{service_name}*, tenho esses 2 horários livres:\n"
+                        f"1️⃣ {s1}\n"
+                        f"2️⃣ {s2}\n"
+                        f"Qual desses fica melhor pra você?"
                     )
                 elif len(suggestions) == 1:
                     s1 = suggestions[0]["label"]
                     parts.append(
-                        f"📅 Para *{service_name}*, temos disponível *{s1}*. Posso confirmar para você?"
+                        f"📅 Pra *{service_name}*, tenho livre {s1}. Posso confirmar pra você?"
                     )
 
             elif tool_name == "create_booking" and p.get("status") == "ok":
                 service_name = data.get("service", "Atendimento")
                 label = data.get("label", "")
                 parts.append(
-                    f"✅ Agendamento confirmado para *{service_name}* em *{label}*! Te esperamos lá."
+                    f"✅ Agendamento confirmado pra *{service_name}* em {label}! Te esperamos lá."
                 )
 
         if closing_question:
             parts.append(closing_question)
-        elif len(parts) == 1:
+        elif not parts:
+            parts.append("Como posso te ajudar hoje?")
+        elif len(parts) == 1 and greeting:
             parts.append("Como posso te ajudar hoje?")
         elif presented_featured_highlights:
             if "segmento: `psychology`" in sys_text:
                 parts.append(
-                    "Para eu te indicar a modalidade e o profissional ideal: o atendimento seria para *adulto ou criança*, "
-                    "e você busca *psicoterapia* ou *avaliação neuropsicológica*?"
+                    "O atendimento seria para adulto ou criança, e você busca psicoterapia ou avaliação neuropsicológica?"
                 )
             elif "segmento: `pools`" in sys_text:
                 parts.append(
-                    "Para eu te indicar o projeto ideal: de qual *cidade* você fala e qual é o *espaço aproximado* "
-                    "disponível no seu terreno?"
+                    "De qual cidade você fala e qual o espaço aproximado disponível no terreno?"
                 )
             elif "segmento: `generic`" in sys_text:
                 parts.append(
-                    "Para eu te indicar o plano ideal: qual é o seu *segmento* e o seu principal objetivo comercial hoje?"
+                    "Qual é o segmento da sua empresa e o principal objetivo comercial hoje?"
                 )
             else:
                 has_known_size = any(
@@ -1338,14 +1442,13 @@ class DeterministicSalesChatModel(BaseChatModel):
                 )
                 if has_known_size and not is_featured_fallback:
                     parts.append(
-                        "Qual desses modelos faz mais sentido para o seu gosto: o de *molas ensacadas com pillow top* "
-                        "ou o *ortopédico mais firme*? Se quiser, você pode dar uma passada aqui na nossa loja da "
-                        "*Av. Tavares Bastos, 1246F (Marambaia)* para testar pessoalmente ou já garantimos o seu com *entrega grátis*!"
+                        "Qual desses faz mais sentido pra você: o de molas ensacadas ou o ortopédico mais firme? "
+                        "Se quiser, pode passar na loja da Av. Tavares Bastos, 1246F (Marambaia) pra testar."
                     )
                 else:
                     parts.append(
-                        "Para eu te indicar o modelo perfeito para o seu descanso: qual *medida* você precisa "
-                        "(solteiro, casal, queen ou king) e qual a sua preferência de *conforto* (mais firme para a coluna ou mais macio com molas ensacadas)?"
+                        "Qual medida você precisa (solteiro, casal, queen ou king) e prefere ele mais firme pra coluna "
+                        "ou mais macio de molas ensacadas?"
                     )
         elif not any(p.get("tool") in ("check_available_slots", "create_booking") for p in payloads):
             any_out_of_stock = any(
@@ -1356,18 +1459,26 @@ class DeterministicSalesChatModel(BaseChatModel):
             )
             if any_out_of_stock:
                 parts.append(
-                    "Você gostaria que eu verifique a previsão de encomenda/reposição com a fábrica para você "
-                    "ou prefere conhecer as opções a pronta-entrega no tamanho Casal?"
+                    "Quer que eu veja a previsão de reposição com a fábrica ou prefere conhecer as opções a pronta-entrega no casal?"
                 )
             elif "segmento: `psychology`" in sys_text:
                 ask_tail = " A propósito, como posso te chamar?" if not lead_name and "como posso te chamar" not in greeting.lower() else ""
                 parts.append(
-                    f"Gostaria que eu verificasse os horários disponíveis para agendarmos ou ficou alguma dúvida sobre como funciona o atendimento?{ask_tail}"
+                    f"Quer que eu veja os horários disponíveis pra gente agendar ou ficou alguma dúvida?{ask_tail}"
                 )
             elif "segmento: `generic`" in sys_text:
-                parts.append("Quer agendar uma reunião rápida de diagnóstico para montarmos o plano ideal para você?")
+                parts.append("Quer agendar uma reunião rápida de diagnóstico pra montarmos o plano ideal?")
+            elif "segmento: `mattress`" in sys_text:
+                has_location = ("cidade=" in sys_text or "bairro=" in sys_text or has_delivery_in_turn)
+                if not has_location:
+                    parts.append(
+                        "Você mora em qual bairro? Aqui pra Belém e Região Metropolitana a entrega é grátis em 1 a 2 dias úteis, "
+                        "ou se preferir pode dar um pulo na loja da Av. Tavares Bastos, 1246F (Marambaia) pra testar."
+                    )
+                else:
+                    parts.append("Quer fechar esse com entrega grátis ou prefere passar na loja da Tavares Bastos pra testar?")
             else:
-                parts.append("Gostaria de agendar uma visita à nossa loja para experimentar pessoalmente ou prefere já garantir o seu?")
+                parts.append("Quer agendar uma visita à loja pra conhecer de perto ou prefere já garantir o seu?")
 
         return AIMessage(content=sanitize_whatsapp_formatting("\n\n".join(parts)))
 
@@ -1903,12 +2014,22 @@ class AgentNodes:
             }
 
         # Guardrail Pós-LLM: bloqueia qualquer preço (`R$ ...`) que não tenha saído das tools!
+        # Inclui preços já autorizados em turnos anteriores da mesma conversa para nunca punir escolha pós-oferta.
         all_tools = [*(state.get("executed_tools") or []), *recorded_results]
-        prices_ok, unbacked = verify_no_unbacked_prices(final_ai_text, all_tools)
+        session_prices = record_session_authorized_prices(
+            lead,
+            all_tools,
+            now_iso=self._clock().isoformat(),
+        )
+        prices_ok, unbacked = verify_no_unbacked_prices(
+            final_ai_text,
+            all_tools,
+            session_authorized_prices=session_prices,
+        )
         if not prices_ok:
             # Auto-recuperação: se o modelo esqueceu de chamar get_delivery_info / search_catalog
             # ou alucinou uma taxa (ex.: frete R$ 40,00 quando o frete oficial é Grátis),
-            # executa a tool determinística faltante e dá 1 chance de autocorreção antes do handoff.
+            # executa a tool determinística faltante com o contexto completo do lead e dá 1 chance de autocorreção.
             loc_target = lead.attributes.get("bairro") or lead.attributes.get("cidade")
             if (
                 loc_target
@@ -1924,12 +2045,25 @@ class AgentNodes:
                 and "search_catalog" in tools_by_name
             ):
                 try:
-                    await tools_by_name["search_catalog"].ainvoke({"query": user_text})
+                    ctx_kw = _build_context_keywords_from_lead(lead)
+                    recovery_query = " ".join(filter(None, [*ctx_kw, user_text])).strip() or user_text
+                    await tools_by_name["search_catalog"].ainvoke(
+                        {"query": recovery_query, "keywords": ctx_kw}
+                    )
                 except Exception:  # noqa: BLE001
                     pass
 
             all_tools = [*(state.get("executed_tools") or []), *recorded_results]
-            prices_ok, unbacked = verify_no_unbacked_prices(final_ai_text, all_tools)
+            session_prices = record_session_authorized_prices(
+                lead,
+                all_tools,
+                now_iso=self._clock().isoformat(),
+            )
+            prices_ok, unbacked = verify_no_unbacked_prices(
+                final_ai_text,
+                all_tools,
+                session_authorized_prices=session_prices,
+            )
 
             if not prices_ok and new_messages and isinstance(new_messages[-1], AIMessage):
                 # Remove o rascunho com preço não validado e solicita reescrita estrita ao modelo
@@ -1951,7 +2085,11 @@ class AgentNodes:
                     retry_text = sanitize_whatsapp_formatting(
                         _extract_ai_text(getattr(retry_resp, "content", retry_resp))
                     )
-                    retry_ok, retry_unbacked = verify_no_unbacked_prices(retry_text, all_tools)
+                    retry_ok, retry_unbacked = verify_no_unbacked_prices(
+                        retry_text,
+                        all_tools,
+                        session_authorized_prices=session_prices,
+                    )
                     if retry_ok and retry_text:
                         final_ai_text = retry_text
                         prices_ok = True

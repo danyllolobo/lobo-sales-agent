@@ -121,6 +121,8 @@ def build_followup_message(
         return msg
 
     size = lead.attributes.get("tamanho")
+    firmeza = lead.attributes.get("firmeza")
+    tecnologia = lead.attributes.get("tecnologia")
     specialty = lead.attributes.get("especialidade")
     city = lead.attributes.get("bairro") or lead.attributes.get("cidade")
 
@@ -128,84 +130,90 @@ def build_followup_message(
     if strategy == "breakup":
         return (
             f"Oi{f', {first_name}' if first_name else ''}! Tudo joia? 😊 "
-            f"Como não conseguimos continuar por aqui, vou encerrar seu atendimento na *{display_name}* "
-            "para não te incomodar com mensagens. Quando quiser retomar, é só me mandar um oi que te atendo na hora!"
+            f"Como não conseguimos continuar por aqui, vou encerrar seu atendimento na {display_name} "
+            "pra não ficar te mandando mensagem. Quando quiser retomar, é só dar um oi!"
         )
 
     # Etapa 3 — Quebra de objeção / Reativação (+3 dias)
     if strategy == "objection_break":
         if segment is Segment.MATTRESS:
-            item_ref = f"o colchão *{size.capitalize()}*" if size else "o colchão novo"
+            item_ref = f"o colchão {size}" if size else "o colchão novo"
             return (
                 f"Oi{f', {first_name}' if first_name else ''}, tudo bom? Sei que a semana é corrida! "
-                f"Você ainda está pesquisando {item_ref} aqui na *{display_name}* ou decidiu deixar mais para frente?"
+                f"Você ainda tá vendo {item_ref} aqui na {display_name} ou decidiu deixar mais pra frente?"
             )
         if segment is Segment.PSYCHOLOGY:
             return (
-                f"Oi{f', {first_name}' if first_name else ''}! Passando com carinho aqui da *{display_name}* "
-                "para saber se você ainda gostaria de ver um horário para este mês ou se prefere que eu te chame mais adiante."
+                f"Oi{f', {first_name}' if first_name else ''}! Passando por aqui da {display_name} "
+                "pra saber se você ainda quer ver um horário pra este mês ou se prefere deixar mais pra frente."
             )
         return (
             f"Oi{f', {first_name}' if first_name else ''}, tudo joia? Sei que a rotina é corrida! "
-            f"Você ainda tem interesse em avançar com a *{display_name}* agora ou prefere deixar para o próximo mês?"
+            f"Você ainda pensa em avançar com a {display_name} agora ou prefere deixar pro próximo mês?"
         )
 
     # Etapa 2 — Reforço de Valor / Condição (+1 dia)
     if strategy == "value_reinforce":
         if segment is Segment.MATTRESS:
+            item_part = f"pro {size}" if size else "nos modelos da loja"
             return (
-                f"{greeting} 😊 Passando para avisar que ainda consigo manter a condição em até *10x sem juros* "
-                f"(ou desconto à vista no PIX) e *entrega grátis* aqui na *{display_name}*. "
-                "Prefere garantir pelo WhatsApp ou dar uma passada rápida na loja para testar?"
+                f"{greeting} 😊 Passando pra avisar que ainda consigo segurar até 10x sem juros "
+                f"(ou desconto no Pix à vista) e entrega grátis aqui na {display_name} {item_part}. "
+                "Prefere fechar por aqui ou dar uma passada na loja pra testar?"
             )
         if segment is Segment.PSYCHOLOGY:
             return (
-                f"{greeting} 😊 Aqui na *{display_name}* abrimos novos horários na agenda desta semana "
-                "(e emitimos recibo para reembolso no plano de saúde). Quer que eu veja o melhor dia para você?"
+                f"{greeting} 😊 Aqui na {display_name} abriram novos horários na agenda desta semana "
+                "(com recibo detalhado pra reembolso no plano de saúde). Quer que eu veja o melhor dia pra você?"
             )
         if segment is Segment.POOLS:
             return (
-                f"{greeting} 🏊‍♂️ Nossa equipe técnica da *{display_name}* vai estar na sua região esta semana. "
-                "Quer aproveitar para agendarmos a avaliação do seu espaço sem compromisso?"
+                f"{greeting} Nossa equipe técnica da {display_name} vai estar na sua região esta semana. "
+                "Quer aproveitar pra gente agendar a visita no seu espaço sem compromisso?"
             )
         return (
-            f"{greeting} 😊 Passando aqui da *{display_name}* porque ainda consigo segurar aquela condição "
-            "que conversamos ontem. Ficou alguma dúvida para avançarmos?"
+            f"{greeting} 😊 Passando aqui da {display_name} porque ainda consigo manter aquela condição "
+            "que a gente conversou ontem. Ficou alguma dúvida pra avançar?"
         )
 
     # Etapa 1 — Retomada Quente no mesmo dia (warm_check)
     if segment is Segment.MATTRESS:
+        if size and (firmeza or tecnologia):
+            pref_label = firmeza or tecnologia
+            return (
+                f"{greeting} 😊 Ainda tenho opção no {size} ({pref_label}) a pronta-entrega aqui na {display_name} "
+                "com entrega grátis. Qual bairro seria a entrega pra eu confirmar o prazo pra ti?"
+            )
         if size:
             return (
-                f"{greeting} 😊 Passando rapidinho porque ainda tenho o modelo *{size.capitalize()}* "
-                f"a pronta-entrega aqui na *{display_name}* com frete grátis. "
-                "Ficou alguma dúvida sobre as medidas ou prefere que eu separe ele para você?"
+                f"{greeting} 😊 Ainda tenho opções no tamanho {size} a pronta-entrega aqui na {display_name}. "
+                "Você prefere um colchão mais firme pra coluna ou mais macio de molas ensacadas?"
             )
         return (
-            f"{greeting} 😊 Passando para saber se conseguiu ver as opções de colchão que te mandei "
-            f"aqui da *{display_name}*. Qual medida fica melhor para o seu quarto hoje?"
+            f"{greeting} 😊 Passando pra saber se conseguiu ver as opções aqui da {display_name}. "
+            "Qual medida de colchão você tá procurando?"
         )
 
     if segment is Segment.PSYCHOLOGY:
         if specialty:
             return (
-                f"{greeting} 😊 Passando com carinho aqui da *{display_name}* para saber se ficou alguma dúvida "
-                f"sobre o atendimento de *{specialty}*. Se quiser, posso verificar os horários desta semana para você."
+                f"{greeting} 😊 Passando aqui da {display_name} pra saber se ficou alguma dúvida "
+                f"sobre o atendimento de {specialty}. Se quiser, posso ver os horários desta semana pra você."
             )
         return (
-            f"{greeting} 😊 Passando aqui da *{display_name}* para saber se posso te ajudar com alguma dúvida "
-            "sobre nossos atendimentos e horários disponíveis."
+            f"{greeting} 😊 Passando aqui da {display_name} pra saber se ficou alguma dúvida "
+            "sobre nossos atendimentos e horários desta semana."
         )
 
     if segment is Segment.POOLS:
-        loc_part = f" aí em *{city}*" if city else ""
+        loc_part = f" aí em {city}" if city else ""
         return (
-            f"{greeting} 🏊‍♂️ Passando aqui da *{display_name}* para saber se conseguiu medir o espaço do terreno{loc_part}. "
-            "Quer que eu separe um horário para nossa visita técnica?"
+            f"{greeting} Passando aqui da {display_name} pra saber se você já conseguiu medir o espaço do terreno{loc_part}. "
+            "Quer que eu separe um horário pra nossa visita técnica?"
         )
 
     return (
-        f"{greeting} 😊 Passando aqui da *{display_name}* para saber se ficou alguma dúvida sobre o que conversamos. "
+        f"{greeting} 😊 Passando aqui da {display_name} pra saber se ficou alguma dúvida sobre o que conversamos. "
         "Consegue falar rapidinho por aqui?"
     )
 
@@ -220,13 +228,51 @@ class FollowUpService:
         conversation_store: LeadConversationStore,
         pause_registry: AIPauseRegistry,
         gateway_resolver: Callable[[Any], WhatsAppGateway],
+        buffer: Any | None = None,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._store = store
         self._conv_store = conversation_store
         self._pause = pause_registry
         self._gateway_resolver = gateway_resolver
+        self._buffer = buffer
         self._clock = clock
+
+    @staticmethod
+    def _parse_iso_dt(raw: Any) -> datetime | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.strip())
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=utcnow().tzinfo)
+        except ValueError:
+            return None
+
+    async def _active_conversation_conflict(self, lead: LeadProfile) -> str | None:
+        """Retorna motivo de skip se houver mensagem em debounce, turno em processamento ou inbound mais recente."""
+        if self._buffer is not None:
+            session_id = lead.attributes.get("_wa_session")
+            try:
+                if await self._buffer.has_active_turn_or_pending(
+                    lead.tenant_id, lead.phone, session_id=session_id
+                ):
+                    return "active_buffer_or_turn_lock"
+            except Exception:  # noqa: BLE001
+                pass
+
+        last_inbound: datetime | None = None
+        if hasattr(self._conv_store, "get_last_inbound_at"):
+            try:
+                last_inbound = await self._conv_store.get_last_inbound_at(lead.tenant_id, lead.phone)
+            except Exception:  # noqa: BLE001
+                last_inbound = None
+        if last_inbound is None:
+            last_inbound = self._parse_iso_dt(lead.attributes.get("_last_inbound_at"))
+
+        last_outbound = self._parse_iso_dt(lead.attributes.get("_last_outbound_at")) or lead.last_interaction_at
+        if last_inbound is not None and last_outbound is not None and last_inbound > last_outbound:
+            return "recent_inbound_pending_reply"
+        return None
 
     async def run_sweep(
         self,
@@ -303,6 +349,17 @@ class FollowUpService:
                 )
                 continue
 
+            conflict_reason = await self._active_conversation_conflict(lead)
+            if conflict_reason:
+                skipped.append(
+                    {
+                        "tenant_id": lead.tenant_id,
+                        "phone": mask_phone(lead.phone),
+                        "reason": conflict_reason,
+                    }
+                )
+                continue
+
             steps = resolve_effective_steps(t_cfg)
             followup_count = int(lead.attributes.get("followup_count") or 0)
             if followup_count >= len(steps):
@@ -343,6 +400,18 @@ class FollowUpService:
             eligible.append(candidate_info)
 
             if dry_run:
+                continue
+
+            # Dupla checagem antes do disparo para evitar condição de corrida com nova mensagem do cliente
+            late_conflict = await self._active_conversation_conflict(lead)
+            if late_conflict:
+                skipped.append(
+                    {
+                        "tenant_id": lead.tenant_id,
+                        "phone": mask_phone(lead.phone),
+                        "reason": late_conflict,
+                    }
+                )
                 continue
 
             try:

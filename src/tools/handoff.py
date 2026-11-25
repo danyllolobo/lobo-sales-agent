@@ -60,44 +60,40 @@ REASON_LABELS: dict[HandoffReason, str] = {
 
 CUSTOMER_MESSAGES: dict[HandoffReason, str] = {
     HandoffReason.CUSTOMER_REQUEST: (
-        "Claro! Já chamei uma pessoa da nossa supervisão aqui da equipe para dar sequência "
-        "ao seu atendimento. Só um instante! 😊"
+        "Já chamei uma pessoa da nossa supervisão pra seguir seu atendimento por aqui. Só um instante! 😊"
     ),
     HandoffReason.UNKNOWN_ANSWER: (
-        "Ótima pergunta! Para te passar essa informação com total precisão, vou alinhar agora "
-        "mesmo com o meu gerente comercial e já te retorno com os detalhes!"
+        "Vou confirmar esse detalhe agora com o meu gerente comercial pra te passar tudo certo e já te retorno por aqui!"
     ),
     HandoffReason.DISCOUNT_NEGOTIATION: (
-        "Essa condição exclusiva foge da minha alçada de consultor. Vou conversar diretamente "
-        "com o meu gerente comercial aqui da nossa equipe comercial agora para ver se ele autoriza "
-        "essa condição especial para você, combinado? Só um instante enquanto ele valida!"
+        "Essa condição foge do que consigo liberar direto por aqui. Vou falar agora com o meu gerente comercial "
+        "aqui da nossa equipe comercial pra ver se ele autoriza pra você, tá bom? Só um instante!"
     ),
     HandoffReason.PRICE_UNAVAILABLE: (
-        "Para te passar o orçamento personalizado certinho, vou validar agora mesmo com o meu "
-        "gerente comercial e já te retorno por aqui com os detalhes, combinado?"
+        "Esse item depende de cotação sob medida. Vou ver o valor exato agora com o meu gerente comercial "
+        "e já te chamo por aqui!"
     ),
     HandoffReason.TECHNICAL_FAILURE: (
-        "Tivemos uma rápida instabilidade por aqui, mas já chamei uma pessoa da nossa supervisão "
-        "para continuar seu atendimento agora mesmo. Só um instante, por favor!"
+        "Tivemos uma rápida instabilidade por aqui, mas já acionei nossa supervisão pra continuar seu atendimento "
+        "agora mesmo. Só um instante!"
     ),
     HandoffReason.OTHER: (
-        "Vou alinhar esse detalhe com o meu gerente comercial da nossa equipe e já te retorno "
-        "por aqui em instantes!"
+        "Vou alinhar isso rapidinho com o meu gerente comercial e já te retorno por aqui!"
     ),
 }
 
 PSYCHOLOGY_ESCALATION_MESSAGES: dict[HandoffReason, str] = {
     HandoffReason.UNKNOWN_ANSWER: (
-        "Para te direcionar ao profissional com a abordagem mais assertiva para o seu caso, "
-        "vou alinhar essa especificidade com a nossa coordenação clínica e já te retorno com os detalhes!"
+        "Pra te direcionar pro profissional mais indicado pro seu caso, vou alinhar esse detalhe com a nossa "
+        "coordenação clínica e já te retorno!"
     ),
     HandoffReason.PRICE_UNAVAILABLE: (
-        "Para te direcionar ao profissional com a abordagem mais assertiva para o seu caso, "
-        "vou alinhar os detalhes desse protocolo com a nossa coordenação clínica e já te retorno!"
+        "Pra confirmar esse protocolo certinho com você, vou alinhar os detalhes com a nossa coordenação clínica "
+        "e já te retorno por aqui!"
     ),
     HandoffReason.DISCOUNT_NEGOTIATION: (
-        "Essa condição especial foge da minha alçada aqui no acolhimento. Vou conversar diretamente "
-        "com a nossa coordenação clínica agora para ver se conseguimos autorizar para você, combinado? Só um instante!"
+        "Essa condição foge do que consigo liberar por aqui. Vou conversar com a nossa coordenação clínica agora "
+        "pra ver se conseguimos aprovar pra você, tá bem? Só um instante!"
     ),
 }
 

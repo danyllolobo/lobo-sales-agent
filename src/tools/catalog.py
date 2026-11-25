@@ -56,6 +56,17 @@ _UFS = frozenset(
 )
 
 _KNOWN_SIZES = frozenset({"solteiro", "casal", "queen", "king"})
+_NON_STANDARD_SIZES: dict[str, str] = {
+    "solteirao": "solteirão (0,96x2,03m)",
+    "viuva": "viúva (1,28x1,88m)",
+}
+_DEMO_PREFIX_RE = re.compile(r"\[DEMO\]\s*", re.IGNORECASE)
+
+
+def _clean_demo_prefix(val: str | None) -> str | None:
+    if not val:
+        return val
+    return _DEMO_PREFIX_RE.sub("", val).strip() or None
 
 
 def _catalog_sizes(catalog: CatalogConfig) -> frozenset[str]:
@@ -80,13 +91,13 @@ PRICE_SHOW_INSTRUCTION = (
 )
 
 OUT_OF_STOCK_INSTRUCTION = (
-    "AVISO DE DISPONIBILIDADE: o item/variante pesquisado está indisponível para pronta-entrega no momento (in_stock=False). "
-    "Conduta de consultor humano: "
-    "1. Informe com naturalidade e honestidade que essa opção está temporariamente indisponível para pronta-entrega. "
-    "2. Você pode informar o valor oficial formatado normalmente (price_formatted / installments_formatted). "
-    "3. NÃO acione o handoff por causa de disponibilidade. "
-    "4. Pergunte, em UMA frase, se o cliente prefere que você verifique o prazo de reposição/encomenda "
-    "ou se quer conhecer uma alternativa disponível (outra variante ou item parecido do catálogo)."
+    "AVISO DE DISPONIBILIDADE: o item/variante pesquisado está sem pronta-entrega hoje na loja (in_stock=False). "
+    "Conduta de vendedor humano: "
+    "1. NUNCA diga 'cadastrado', 'no sistema', 'na linha de' ou 'no momento estamos temporariamente sem unidades'. "
+    "Fale de forma direta e natural que acabou na pronta-entrega da loja hoje. "
+    "2. Só informe preço oficial se o item for EXATAMENTE da medida que o cliente pediu; se for outro tamanho, não mostre card/preço de produto esgotado. "
+    "3. NÃO acione o handoff por causa de estoque. "
+    "4. Em uma pergunta simples, ofereça ver prazo de encomenda na fábrica ou mostrar opções em estoque de outro tamanho."
 )
 
 DELIVERY_OK_INSTRUCTION = (
@@ -309,9 +320,45 @@ class CatalogService:
         synonyms = _synonym_map(catalog)
         terms = _expand(tokens, synonyms)
         wanted_category = normalize_text(category) if category else None
-        known_sizes = _catalog_sizes(catalog)
+        catalog_sizes = _catalog_sizes(catalog)
+        known_sizes = catalog_sizes | frozenset(_NON_STANDARD_SIZES.keys())
         requested_sizes = terms & known_sizes
         query_age = _extract_query_age(text)
+
+        # Tamanho fora do padrão (ex.: "solteirão" / "viúva") sem item correspondente no catálogo:
+        # não confunde com "solteiro" padrão nem despeja card de item esgotado diferente do pedido.
+        for req_sz in sorted(requested_sizes):
+            has_exact_size_item = any(
+                it.active and normalize_text(it.attributes.get("tamanho", "")) == req_sz
+                for it in catalog.items
+            )
+            if not has_exact_size_item and req_sz in _NON_STANDARD_SIZES:
+                available_sizes = sorted(
+                    {
+                        normalize_text(it.attributes.get("tamanho", ""))
+                        for it in catalog.items
+                        if it.active and it.in_stock and it.attributes.get("tamanho")
+                    }
+                )
+                return ToolResult.success(
+                    tool,
+                    tenant_id,
+                    {
+                        "results": [],
+                        "total": 0,
+                        "has_in_stock": False,
+                        "requested_size_unavailable": req_sz,
+                        "requested_size_label": _NON_STANDARD_SIZES[req_sz],
+                        "available_in_stock_sizes": available_sizes,
+                    },
+                    instruction=(
+                        f"Não temos pronta-entrega hoje para a medida {_NON_STANDARD_SIZES[req_sz]}. "
+                        "NUNCA diga 'cadastrado', 'no sistema' ou mostre ficha/preço de outro tamanho esgotado "
+                        "como se fosse essa medida. Avise em 2 linhas naturais que hoje está sem pronta-entrega "
+                        "nessa medida, diga que pode ver prazo de fábrica ou mostrar tamanho em estoque "
+                        f"({', '.join(available_sizes)}) e faça 1 pergunta simples."
+                    ),
+                )
 
         # Verifica se algum item ativo possui atributo de faixa etária compatível com `query_age`
         has_any_age_match = False
@@ -434,20 +481,38 @@ class CatalogService:
         catalog = self._store.get(tenant_id).catalog
         item = catalog.get(item_code)
         if item is None:
-            return ToolResult.needs_human(
-                tool, tenant_id, ToolStatus.NOT_FOUND, "item_not_found", instruction=NO_PRICE_INSTRUCTION
+            return ToolResult(
+                tool=tool,
+                tenant_id=tenant_id,
+                status=ToolStatus.NOT_FOUND,
+                requires_human=False,
+                reason="item_not_found",
+                data={"requested_item_id": item_code},
+                agent_instruction=(
+                    "Código de item não encontrado. NÃO informe nenhum valor inventado, NÃO cite códigos internos "
+                    "ao cliente e NÃO acione handoff: use search_catalog para consultar os itens disponíveis."
+                ),
             )
         price, in_stock, variant_name = item.price, item.in_stock, None
         if variant:
             v = item.variant(variant)
             if v is None:
-                return ToolResult.needs_human(
-                    tool,
-                    tenant_id,
-                    ToolStatus.NOT_FOUND,
-                    "variant_not_found",
-                    instruction=NO_PRICE_INSTRUCTION,
-                    data={"available_variants": [x.code for x in item.variants]},
+                return ToolResult(
+                    tool=tool,
+                    tenant_id=tenant_id,
+                    status=ToolStatus.NOT_FOUND,
+                    requires_human=False,
+                    reason="variant_not_found",
+                    data={
+                        "item_id": item.item_id,
+                        "name": item.name,
+                        "available_variants": [x.code for x in item.variants],
+                        "available_variant_names": [x.name for x in item.variants],
+                    },
+                    agent_instruction=(
+                        "Variante não encontrada para este item. NÃO informe nenhum valor inventado e NÃO acione handoff: "
+                        "informe naturalmente as opções disponíveis ou consulte search_catalog."
+                    ),
                 )
             price, in_stock, variant_name = v.price, v.in_stock, v.name
 
@@ -552,7 +617,7 @@ class CatalogService:
         delivery = tenant_data.delivery
         raw = (city or "").strip()
         served = self._served_cities(delivery)
-        store_location = tenant_data.business_info.get("location")
+        store_location = _clean_demo_prefix(tenant_data.business_info.get("location"))
 
         resolution: GeoResolution | None = None
         match = self._zone_for_city(delivery, raw)
@@ -622,7 +687,7 @@ class CatalogService:
     @tool_guard("get_business_info")
     async def get_business_info(self, tenant_id: str, info_type: BusinessInfoType) -> ToolResult:
         tool = "get_business_info"
-        info = self._store.get(tenant_id).business_info.get(info_type)
+        info = _clean_demo_prefix(self._store.get(tenant_id).business_info.get(info_type))
         if not info:
             return ToolResult(
                 tool=tool,
@@ -667,7 +732,7 @@ class CatalogService:
             "installments_formatted": installments_formatted,
             "cash_price": price.cash_amount,
             "cash_price_formatted": format_brl(price.cash_amount) if price.cash_amount is not None else None,
-            "price_note": price.note,
+            "price_note": _clean_demo_prefix(price.note),
             "price_updated_at": price.updated_at,
         }
         return {k: v for k, v in payload.items() if v is not None}

@@ -22,7 +22,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.agent.state import AgentIntent, ConversationStage
-from src.core.schemas import Segment, split_ad_metadata_from_text
+from src.core.schemas import LeadProfile, Segment, split_ad_metadata_from_text
 from src.tools.geo import resolve_city_in_text, resolve_neighborhood
 from src.tools.handoff import HandoffReason
 from src.tools.results import ToolResult, normalize_text
@@ -176,8 +176,15 @@ _CATALOG_KEYWORDS: tuple[str, ...] = (
     "casal",
     "queen",
     "king",
+    "solteirao",
+    "viuva",
     "solteiro",
+    "firme",
+    "mais firme",
+    "macio",
+    "mais macio",
     "cama box",
+    "base box",
     "piscina",
     "piscinas",
     "fibra",
@@ -319,8 +326,10 @@ def extract_lead_attributes(
         attrs["bairro"] = neighborhood_label
         attrs.setdefault("cidade", parent_city)
 
-    # Tamanho / tecnologia de colchão
+    # Tamanho / tecnologia / conforto de colchão (detecta solteirão/viúva antes de solteiro)
     for size, aliases in (
+        ("solteirao", ("solteirao", "96x203", "0 96x2 03", "solteiro king")),
+        ("viuva", ("viuva", "128x188", "1 28x1 88", "meio casal")),
         ("casal", ("casal", "138x188")),
         ("queen", ("queen", "158x198")),
         ("king", ("king", "193x203")),
@@ -334,8 +343,23 @@ def extract_lead_attributes(
         attrs["tecnologia"] = "molas ensacadas"
     elif " ortopedico " in norm or " ortopedica " in norm:
         attrs["tecnologia"] = "ortopédico"
-    elif " espuma " in norm or " d33 " in norm:
+    elif " espuma " in norm or " d33 " in norm or " d45 " in norm:
         attrs["tecnologia"] = "espuma"
+
+    if " extra firme " in norm:
+        attrs["firmeza"] = "extra firme"
+    elif any(f in norm for f in (" mais firme ", " bem firme ", " firme ", " durinho ", " duro ")):
+        attrs["firmeza"] = "firme"
+    elif any(m in norm for m in (" mais macio ", " bem macio ", " macio ", " fofinho ", " pillow top ")):
+        attrs["firmeza"] = "macio"
+
+    if any(c in norm for c in (" coluna ", " dor nas costas ", " costas ", " lombar ", " postura ")):
+        attrs["objetivo_conforto"] = "coluna"
+
+    if any(b in norm for b in (" com box ", " cama box ", " base box ", " conjunto ")):
+        attrs["formato_cama"] = "conjunto com box"
+    elif any(b in norm for b in (" so o colchao ", " apenas o colchao ", " somente o colchao ")):
+        attrs["formato_cama"] = "so colchao"
 
     # Piscinas
     for dim, label in (("6x3", "6x3m"), ("6 x 3", "6x3m"), ("7x3", "7x3,5m"), ("8x4", "8x4m")):
@@ -490,8 +514,11 @@ class JEVGuard:
 
         # 5. Roteamento de estágio comercial
         has_booking = any(k in norm for k in _BOOKING_KEYWORDS)
-        has_catalog = any(f" {k} " in norm or k in norm for k in _CATALOG_KEYWORDS) or bool(
-            attrs.get("idade_paciente")
+        has_catalog = (
+            any(f" {k} " in norm or k in norm for k in _CATALOG_KEYWORDS)
+            or bool(attrs.get("idade_paciente"))
+            or bool(attrs.get("tamanho"))
+            or bool(attrs.get("firmeza"))
         )
         has_delivery = (
             any(k in norm for k in _DELIVERY_KEYWORDS)
@@ -584,11 +611,59 @@ def extract_authorized_prices(executed_tools: list[ToolResult]) -> set[str]:
     return authorized
 
 
+def load_session_authorized_prices(lead: LeadProfile | None) -> set[str]:
+    """Lê os valores monetários (`2899,00`, `3699,00`, etc.) previamente autorizados na conversa."""
+    if lead is None or not lead.attributes:
+        return set()
+    raw = str(lead.attributes.get("_authorized_prices_session") or "").strip()
+    if not raw:
+        return set()
+    authorized: set[str] = set()
+    tokens: list[str]
+    if raw.startswith("["):
+        try:
+            import json
+
+            parsed = json.loads(raw)
+            tokens = [str(x) for x in parsed if isinstance(x, (str, int, float))]
+        except Exception:  # noqa: BLE001
+            tokens = [t.strip() for t in raw.split("|") if t.strip()]
+    else:
+        tokens = [t.strip() for t in raw.split("|") if t.strip()]
+    for tok in tokens:
+        if tok:
+            authorized.add(_normalize_brl_token(tok.removeprefix("R$").strip()))
+    return authorized
+
+
+def record_session_authorized_prices(
+    lead: LeadProfile,
+    executed_tools: list[ToolResult],
+    *,
+    now_iso: str | None = None,
+    max_tokens: int = 80,
+) -> set[str]:
+    """Persiste em `lead.attributes` os preços oficiais retornados pelas ferramentas nesta sessão."""
+    existing = load_session_authorized_prices(lead)
+    fresh = extract_authorized_prices(executed_tools)
+    merged = sorted(existing | fresh)
+    if len(merged) > max_tokens:
+        merged = merged[-max_tokens:]
+    if merged:
+        lead.attributes["_authorized_prices_session"] = "|".join(merged)
+        if now_iso:
+            lead.attributes["_authorized_prices_updated_at"] = now_iso
+    return set(merged)
+
+
 def verify_no_unbacked_prices(
     reply_text: str | None,
     executed_tools: list[ToolResult],
+    *,
+    session_authorized_prices: set[str] | list[str] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verifica se todo `R$ <valor>` no texto de saída veio de uma ferramenta determinística.
+    """Verifica se todo `R$ <valor>` no texto de saída veio de uma ferramenta determinística
+    neste turno ou de retorno previamente validado na mesma sessão.
 
     Retorna `(True, [])` se seguro, ou `(False, [valores_alucinados])` se houver violação.
     """
@@ -599,6 +674,11 @@ def verify_no_unbacked_prices(
         return True, []
 
     authorized = extract_authorized_prices(executed_tools)
+    if session_authorized_prices:
+        for tok in session_authorized_prices:
+            clean = str(tok).strip().removeprefix("R$").strip()
+            if clean:
+                authorized.add(_normalize_brl_token(clean))
     unbacked: list[str] = []
     for raw in mentioned:
         norm = _normalize_brl_token(raw)

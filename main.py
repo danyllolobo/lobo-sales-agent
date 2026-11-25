@@ -45,7 +45,7 @@ from src.core.exceptions import (
     TenantNotFoundError,
 )
 from src.core.sandbox import RESET_CONFIRMATION_TEXT, SandboxAction, SandboxGuard
-from src.core.schemas import IncomingMessage, MessageBatch, OutgoingMessage, Provider, TenantId, mask_phone
+from src.core.schemas import IncomingMessage, MessageBatch, OutgoingMessage, Provider, TenantId, mask_phone, utcnow
 from src.crm import CRMConnector, create_crm
 from src.gateways import WhatsAppGateway, create_gateway
 from src.tools.calendar import CalendarService
@@ -226,6 +226,7 @@ def create_app(
             conversation_store=conv_store,
             pause_registry=pause_registry,
             gateway_resolver=lambda p: get_gateway_for(app, p),
+            buffer=buffer,
         )
         app.state.followup_scheduler = FollowUpScheduler(
             app.state.followup,
@@ -378,6 +379,12 @@ def create_app(
                     silence_seconds=tenant.tenant.debounce_silence_seconds,
                     max_window_seconds=tenant.tenant.debounce_max_window_seconds,
                 )
+                if result.accepted:
+                    await app.state.conversation_store.mark_inbound_received(
+                        allowed_message.tenant_id,
+                        allowed_message.contact_phone,
+                        utcnow(),
+                    )
                 summary["accepted" if result.accepted else "duplicates"] += 1
         except MessageBufferError as exc:
             # 503 => o provedor reenvia (AstraCalls/WAHA têm retry), sem perder a mensagem.

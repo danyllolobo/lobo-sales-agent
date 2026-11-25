@@ -803,11 +803,18 @@ _LIST_LINE_RE = re.compile(r"^\s*(?:✅|•|[-*]\s+|\d+[.)]\s+|[1-9]️⃣)")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _BROKEN_BOLD_RE = re.compile(r"\*{2,}([^*\n]+?)\*{1,}|\*{1,}([^*\n]+?)\*{2,}")
 _EM_DASH_SURROUNDED_RE = re.compile(r"\s+—\s+")
+_DEMO_TAG_RE = re.compile(r"\[DEMO\]\s*", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_MD_HR_RE = re.compile(r"(?m)^\s*-{3,}\s*$")
+_LLM_INTERNAL_ARTIFACTS_RE = re.compile(
+    r"\[cite:\s*[^\]]+\]|:contentReference\[[^\]]+\](?:\([^)]*\))?|【[^】]*】|\bturn\d+search\d+\b",
+    re.IGNORECASE,
+)
 
 
 def sanitize_whatsapp_formatting(text: str) -> str:
     """Converte negritos Markdown (`**texto**` ou `**texto*`) para o padrão nativo do WhatsApp (`*texto*`)
-    e remove vícios visuais de IA (como travessões literários ` — ` no meio de frases).
+    e remove vícios visuais de IA (travessões literários, aspas curvas, cabeçalhos Markdown, `[DEMO]` e artefatos internos).
     """
     if not text:
         return ""
@@ -818,7 +825,14 @@ def sanitize_whatsapp_formatting(text: str) -> str:
 
     cleaned = _BROKEN_BOLD_RE.sub(_repl, text)
     cleaned = _EM_DASH_SURROUNDED_RE.sub(", ", cleaned)
-    return cleaned
+    cleaned = cleaned.replace("—", ", ")
+    cleaned = cleaned.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    cleaned = _DEMO_TAG_RE.sub("", cleaned)
+    cleaned = _MD_HEADING_RE.sub("", cleaned)
+    cleaned = _MD_HR_RE.sub("", cleaned)
+    cleaned = _LLM_INTERNAL_ARTIFACTS_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _is_list_paragraph(para: str) -> bool:

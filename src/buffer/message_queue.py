@@ -294,6 +294,41 @@ class MessageBuffer:
         except _REDIS_ERRORS as exc:
             raise MessageBufferError("falha ao consultar buffer", tenant_id=tenant_id) from exc
 
+    async def has_active_turn_or_pending(
+        self,
+        tenant_id: str,
+        contact_phone: str,
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        """Retorna True se houver mensagem em buffer de debounce ou lock de processamento ativo para o contato."""
+        norm_tenant = _TENANT_ADAPTER.validate_python(tenant_id)
+        norm_phone = normalize_phone(contact_phone)
+
+        for wk, wtask in list(self._waiters.items()):
+            if wk.tenant_id == norm_tenant and wk.contact_phone == norm_phone and not wtask.done():
+                return True
+
+        try:
+            if session_id and session_id.strip():
+                base = self.make_key(norm_tenant, session_id, norm_phone).redis_base(self._prefix)
+                if int(await self._redis.llen(f"{base}:msgs")) > 0:
+                    return True
+                if int(await self._redis.exists(f"{base}:lock")) > 0:
+                    return True
+
+            pattern = f"{self._prefix}:{{{norm_tenant}:*:{norm_phone}}}:*"
+            async for raw_key in self._redis.scan_iter(match=pattern, count=50):
+                key_str = _s(raw_key)
+                if key_str.endswith(":msgs") and int(await self._redis.llen(key_str)) > 0:
+                    return True
+                if key_str.endswith(":lock") and int(await self._redis.exists(key_str)) > 0:
+                    return True
+        except _REDIS_ERRORS:
+            logger.debug("Falha não-crítica ao checar buffer ativo para %s", mask_phone(norm_phone))
+            return False
+        return False
+
     @contextlib.asynccontextmanager
     async def processing_lock(
         self,

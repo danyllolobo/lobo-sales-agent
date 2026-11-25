@@ -146,8 +146,11 @@ async def test_scenario_1_ad_lead_wants_other_models_shows_featured_highlights_z
     assert catalog_calls[0].data.get("featured_fallback") is True
     assert FEATURED_FALLBACK_INSTRUCTION in (catalog_calls[0].agent_instruction or "")
 
-    assert "CS-ENS-CASAL" in res.reply_text
-    assert "CS-ENS-QUEEN" in res.reply_text
+    result_ids = {r.get("item_id") for r in catalog_calls[0].data.get("results") or []}
+    assert "CS-ENS-CASAL" in result_ids
+    assert "CS-ENS-QUEEN" in result_ids
+    assert "Colchão Molas Ensacadas Prime Casal" in res.reply_text
+    assert "Colchão Molas Ensacadas Prime Queen" in res.reply_text
     assert "R$ 2.899,00" in res.reply_text
     assert "R$ 3.499,00" in res.reply_text
 

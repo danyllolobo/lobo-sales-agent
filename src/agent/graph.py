@@ -160,9 +160,45 @@ class LeadConversationStore:
         self._prefix = prefix
         self._ttl = ttl_seconds
         self._memory: dict[str, str] = {}
+        self._inbound_at: dict[str, datetime] = {}
 
     def _key(self, tenant_id: str, phone: str) -> str:
         return f"{self._prefix}:{tenant_id}:{normalize_phone(phone)}"
+
+    def _inbound_key(self, tenant_id: str, phone: str) -> str:
+        return f"{self._prefix}:inbound_at:{tenant_id}:{normalize_phone(phone)}"
+
+    async def mark_inbound_received(
+        self,
+        tenant_id: str,
+        phone: str,
+        at: datetime | None = None,
+    ) -> datetime:
+        """Registra o instante de recebimento no webhook (antes mesmo de o debounce fechar)."""
+        ts = at or utcnow()
+        norm_phone = normalize_phone(phone)
+        key = self._key(tenant_id, norm_phone)
+        self._inbound_at[key] = ts
+        if self._redis is not None:
+            try:
+                await self._redis.set(self._inbound_key(tenant_id, norm_phone), ts.isoformat(), ex=self._ttl)
+            except (RedisError, OSError):
+                logger.debug("Não foi possível gravar inbound_at no Redis para %s", mask_phone(norm_phone))
+        return ts
+
+    async def get_last_inbound_at(self, tenant_id: str, phone: str) -> datetime | None:
+        """Retorna o timestamp UTC do último inbound registrado no webhook ou no perfil do lead."""
+        norm_phone = normalize_phone(phone)
+        key = self._key(tenant_id, norm_phone)
+        if self._redis is not None:
+            try:
+                raw = await self._redis.get(self._inbound_key(tenant_id, norm_phone))
+                if raw:
+                    val = raw.decode() if isinstance(raw, bytes) else str(raw)
+                    return datetime.fromisoformat(val)
+            except (RedisError, OSError, ValueError):
+                pass
+        return self._inbound_at.get(key)
 
     async def load(self, tenant_id: str, phone: str) -> tuple[LeadProfile, list[BaseMessage]]:
         norm_phone = normalize_phone(phone)
@@ -433,6 +469,7 @@ class SalesAgentRunner:
         # O lead respondeu: a régua de follow-up recomeça do 1º toque quando ele silenciar de novo
         for fu_key in ("followup_count", "last_followup_at", "last_followup_strategy"):
             lead.attributes.pop(fu_key, None)
+        lead.attributes["_last_inbound_at"] = batch.flushed_at.isoformat()
         # Canal real do lead (provedor/sessão/chat): o follow-up deve sair pelo MESMO número/sessão
         if batch.provider is not Provider.SIMULATOR:
             lead.attributes["_wa_provider"] = batch.provider.value
@@ -469,15 +506,20 @@ class SalesAgentRunner:
 
             final_state = await self.graph.ainvoke(initial_state)
             updated_lead: LeadProfile = final_state.get("lead", lead)
+            outgoing: OutgoingMessage | None = final_state.get("outgoing_message")
             if updated_lead.status in TERMINAL_LEAD_STATUSES:
                 for fu_key in ("followup_count", "last_followup_at", "last_followup_strategy"):
                     updated_lead.attributes.pop(fu_key, None)
                 if updated_lead.status in (LeadStatus.CLOSED_NOT_FIT, LeadStatus.CLOSED_LOST):
                     updated_lead.attributes["followup_cancelled"] = "true"
+            if outgoing is not None and not final_state.get("silenced"):
+                outbound_ts = max(self._clock(), batch.flushed_at)
+                updated_lead.attributes["_last_outbound_at"] = outbound_ts.isoformat()
+                if updated_lead.last_interaction_at < outbound_ts:
+                    updated_lead.last_interaction_at = outbound_ts
             updated_messages: list[BaseMessage] = final_state.get("messages") or [*history, user_message]
             await self._conv_store.save(updated_lead, updated_messages)
 
-            outgoing: OutgoingMessage | None = final_state.get("outgoing_message")
             executed_tools: list[ToolResult] = list(final_state.get("executed_tools") or [])
             if outgoing is not None and not final_state.get("silenced"):
                 reaction_emoji = pick_reaction_emoji(batch.combined_text, executed_tools=executed_tools)

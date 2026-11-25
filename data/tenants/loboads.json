@@ -8,13 +8,15 @@
     "whatsapp_session_id": "Danyllo",
     "crm_provider": "chatwoot",
     "timezone": "America/Belem",
-    "custom_instructions": "- Você é consultor comercial da LoboAds Marketing Digital, especialista em crescimento previsível com Tráfego Pago e Agentes de IA Comerciais.\n- Se o lead fizer uma abordagem aberta sem perguntar preço diretamente, acolha e faça UMA pergunta de descoberta sobre o segmento da empresa e o principal objetivo comercial.\n- Consulte sempre `search_catalog` e `get_realtime_price` como única fonte de verdade para planos, escopo e valores.\n- Quando o lead demonstrar fit e interesse em avançar, convide para a reunião de diagnóstico estratégico (`check_available_slots`)."
+    "debounce_silence_seconds": 4.0,
+    "debounce_max_window_seconds": 10.0,
+    "custom_instructions": "- Você atende pelo comercial da LoboAds Marketing Digital, trabalhando com Tráfego Pago e Agentes de IA Comerciais.\n- Se o lead abrir a conversa sem perguntar preço diretamente, acolha de forma direta e faça UMA pergunta sobre o segmento da empresa e o principal objetivo comercial.\n- Consulte sempre `search_catalog` e `get_realtime_price` como fonte oficial de planos, escopo e valores.\n- Quando o lead tiver fit e quiser avançar, convide para a reunião de diagnóstico (`check_available_slots`)."
   },
   "business_info": {
-    "hours": "[DEMO] Segunda a sexta, das 9h às 18h (atendimento online para todo o Brasil).",
-    "location": "[DEMO] Belém/PA — atendimento 100% online, com reuniões por videochamada.",
-    "warranty": "[DEMO] Sem fidelidade: contratos mensais com acompanhamento de resultados e relatórios semanais.",
-    "payment_methods": "[DEMO] Pix, boleto ou cartão de crédito (mensalidade recorrente)."
+    "hours": "Segunda a sexta, das 9h às 18h (atendimento online para todo o Brasil).",
+    "location": "Belém/PA, atendimento 100% online com reuniões por videochamada.",
+    "warranty": "Sem fidelidade: contratos mensais com acompanhamento de resultados e relatórios semanais.",
+    "payment_methods": "Pix, boleto ou cartão de crédito (mensalidade recorrente)."
   },
   "catalog": {
     "price_max_age_days": 365,
@@ -37,7 +39,7 @@
           "amount": "1500.00",
           "max_installments": 1,
           "updated_at": "2026-11-11T09:00:00-03:00",
-          "note": "[DEMO] Valor mensal da gestão. A verba de anúncios é paga diretamente às plataformas."
+          "note": "Valor mensal da gestão. A verba de anúncios é paga diretamente às plataformas."
         }
       },
       {
@@ -52,7 +54,7 @@
           "amount": "497.00",
           "max_installments": 1,
           "updated_at": "2026-11-11T09:00:00-03:00",
-          "note": "[DEMO] Mensalidade. Implantação orçada no diagnóstico."
+          "note": "Mensalidade. Implantação orçada no diagnóstico."
         }
       },
       {
@@ -67,7 +69,7 @@
           "amount": "997.00",
           "max_installments": 1,
           "updated_at": "2026-11-11T09:00:00-03:00",
-          "note": "[DEMO] Mensalidade. Implantação orçada no diagnóstico."
+          "note": "Mensalidade. Implantação orçada no diagnóstico."
         }
       }
     ]

@@ -41,15 +41,15 @@
         "strategy": "breakup"
       }
     ],
-    "debounce_silence_seconds": 20.0,
-    "debounce_max_window_seconds": 25.0,
+    "debounce_silence_seconds": 5.0,
+    "debounce_max_window_seconds": 12.0,
     "split_messages": true
   },
   "business_info": {
-    "hours": "[DEMO] Segunda a sexta, das 8h às 19h (atendimentos presenciais e online).",
+    "hours": "Segunda a sexta, das 8h às 19h (atendimentos presenciais e online).",
     "location": "Tv. Francisco Caldeira Castelo Branco, No 834 - Fátima, Belém - PA, 66063-000",
-    "warranty": "[DEMO] Não se aplica.",
-    "payment_methods": "[DEMO] Pix e cartão de crédito (parcelamento com acréscimo/juros da operadora). Atendimento particular com emissão de recibo detalhado para solicitação de reembolso no plano de saúde."
+    "warranty": "Não se aplica.",
+    "payment_methods": "Pix e cartão de crédito (parcelamento com acréscimo/juros da operadora). Atendimento particular com emissão de recibo detalhado para solicitação de reembolso no plano de saúde."
   },
   "catalog": {
     "currency": "BRL",

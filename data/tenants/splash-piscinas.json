@@ -7,13 +7,15 @@
     "whatsapp_provider": "astracalls",
     "crm_provider": "chatwoot",
     "timezone": "America/Belem",
-    "custom_instructions": "- Você faz parte da equipe de consultores de projetos da Splash Piscinas.\n- Se o cliente não perguntar preço diretamente no primeiro contato, acolha com simpatia e faça UMA pergunta de descoberta (cidade e espaço aproximado disponível no terreno).\n- Consulte sempre `search_catalog`, `get_realtime_price` e `get_delivery_info` como única fonte de verdade sobre kits, condições de parcelamento e prazos de entrega.\n- Esclareça com transparência quando escavação e instalação forem orçadas na visita técnica, conforme observação oficial retornada pela ferramenta."
+    "debounce_silence_seconds": 4.0,
+    "debounce_max_window_seconds": 10.0,
+    "custom_instructions": "- Você faz parte da equipe de projetos da Splash Piscinas.\n- Se o cliente não perguntar preço diretamente no primeiro contato, acolha de forma leve e faça UMA pergunta de descoberta (cidade e espaço aproximado disponível no terreno).\n- Consulte sempre `search_catalog`, `get_realtime_price` e `get_delivery_info` como fonte oficial sobre kits, parcelamento e prazos de entrega.\n- Esclareça com transparência quando escavação e instalação forem orçadas na visita técnica, conforme observação retornada pela ferramenta."
   },
   "business_info": {
-    "hours": "[DEMO] Segunda a sexta, das 8h às 17h; sábados, das 8h às 12h.",
-    "location": "[DEMO] Rod. Exemplo, km 5 - Ananindeua/PA (showroom com piscinas expostas).",
-    "warranty": "[DEMO] Garantia de 5 anos na estrutura da piscina de fibra e 1 ano na instalação.",
-    "payment_methods": "[DEMO] Pix, boleto, cartão em até 12x e financiamento sujeito a análise."
+    "hours": "Segunda a sexta, das 8h às 17h; sábados, das 8h às 12h.",
+    "location": "Rod. Exemplo, km 5 - Ananindeua/PA (showroom com piscinas expostas).",
+    "warranty": "Garantia de 5 anos na estrutura da piscina de fibra e 1 ano na instalação.",
+    "payment_methods": "Pix, boleto, cartão em até 12x e financiamento sujeito a análise."
   },
   "catalog": {
     "price_max_age_days": 365,

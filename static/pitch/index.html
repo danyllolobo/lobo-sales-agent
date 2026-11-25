@@ -99,11 +99,6 @@
         <span id="totalSlidesNum">8</span>
       </div>
 
-      <button onclick="toggleNotesModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700/80 flex items-center gap-1.5 transition" title="Ver roteiro do que falar (Tecla N)">
-        <i data-lucide="book-open" class="w-3.5 h-3.5 text-blue-400"></i>
-        <span class="hidden sm:inline">Roteiro do Apresentador</span>
-      </button>
-
       <button onclick="toggleFullscreen()" class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition" title="Tela Cheia (Tecla F)">
         <i data-lucide="maximize-2" class="w-4 h-4"></i>
       </button>
@@ -330,7 +325,7 @@
             <!-- Bot Balão 1 -->
             <div class="flex justify-start">
               <div class="wa-bubble-in p-3 text-slate-200 max-w-[85%] shadow">
-                Olá! Tudo ótimo por aqui? Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊
+                Olá! 😊 Temos sim! Vou te apresentar uma opção de colchão ortopédico de casal e já te explico como funciona a entrega no Tapanã.
                 <div class="text-[9px] text-slate-400 text-right mt-1">19:42</div>
               </div>
             </div>
@@ -338,7 +333,7 @@
             <!-- Bot Balão 2 -->
             <div class="flex justify-start">
               <div class="wa-bubble-in p-3 text-slate-200 max-w-[85%] shadow">
-                Temos sim! O nosso destaque é o <b>Colchão Ortopédico Firme Casal (138x188)</b> com suporte especial para coluna. Ele sai por <b>R$ 1.299,00</b> em até 10x sem juros ou com desconto no Pix à vista!
+                Uma das opções é o <b>Colchão Ortopédico Firme Casal (138x188)</b>, com suporte especial para a coluna. Ele sai por <b>R$ 1.299,00</b>, em até 10x sem juros ou com desconto no Pix à vista!
                 <div class="text-[9px] text-slate-400 text-right mt-1">19:42</div>
               </div>
             </div>
@@ -600,87 +595,12 @@
   </footer>
 
   <!-- ===================================================================== -->
-  <!-- MODAL: ROTEIRO DO APRESENTADOR (PITCH SCRIPT) -->
-  <!-- ===================================================================== -->
-  <div id="notesModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
-    <div class="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 shadow-2xl max-h-[85vh] flex flex-col">
-      <div class="flex items-center justify-between pb-4 border-b border-slate-800">
-        <div class="flex items-center gap-2">
-          <i data-lucide="book-open" class="w-5 h-5 text-blue-400"></i>
-          <h3 class="font-bold text-white text-base">Roteiro do Apresentador (O que Falar no Slide Atual)</h3>
-        </div>
-        <button onclick="toggleNotesModal()" class="text-slate-400 hover:text-white">
-          <i data-lucide="x" class="w-5 h-5"></i>
-        </button>
-      </div>
-
-      <div class="flex-1 overflow-y-auto py-4 text-sm text-slate-300 space-y-4" id="notesContent">
-        <!-- O conteúdo será injetado dinamicamente pelo JS -->
-      </div>
-
-      <div class="pt-4 border-t border-slate-800 flex justify-end">
-        <button onclick="toggleNotesModal()" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white">Fechar (Esc)</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- ===================================================================== -->
   <!-- SCRIPT DE NAVEGAÇÃO E LÓGICA -->
   <!-- ===================================================================== -->
   <script>
     const slides = document.querySelectorAll('.slide');
     const totalSlides = slides.length;
     let currentSlide = 0;
-
-    // Roteiro comercial passo a passo para cada slide
-    const presenterNotes = [
-      // Slide 1
-      `<b>SLIDE 1 — CAPA & POSICIONAMENTO:</b><br/>
-      • <i>O que falar:</i> "Fulano, obrigado pelo tempo. Hoje eu não vim te mostrar um aplicativo ou um software para você ter trabalho de gerenciar. Eu vim te apresentar a nossa nova operação de vendas 24 horas por dia no WhatsApp."<br/>
-      • <i>Frase de impacto:</i> "Você já gasta dinheiro trazendo clientes interessados para o seu WhatsApp. O que a gente fez foi criar uma inteligência que garante que NENHUM desses clientes vá embora sem comprar por falta de atendimento rápido."`,
-
-      // Slide 2
-      `<b>SLIDE 2 — A FERIDA REAL (ONDE ELE PERDE DINHEIRO):</b><br/>
-      • <i>O que falar:</i> "Deixa eu te fazer uma pergunta sincera: quando alguém manda mensagem no seu WhatsApp às 21h de uma quarta-feira ou no domingo à tarde, quem responde?"<br/>
-      • <i>Tocar na dor:</i> "Geralmente ninguém. E na segunda de manhã, seu atendente já chega com 30 mensagens acumuladas, responde correndo 'temos sim' e o cliente já comprou do concorrente."<br/>
-      • <i>Dado estatístico:</i> "Após 5 minutos sem resposta, 80% das chances de venda são perdidas. É literalmente dinheiro de anúncios jogado no lixo."`,
-
-      // Slide 3
-      `<b>SLIDE 3 — COMPARATIVO:</b><br/>
-      • <i>O que falar:</i> "A maioria das empresas tenta resolver isso de duas formas que não funcionam: ou contratam aqueles robôs chatos de 'digite 1 para falar com financeiro' que todo mundo odeia e ninguém lê, ou tentam contratar mais funcionários CLT, o que custa caro e não resolve a noite nem o fim de semana."<br/>
-      • <i>Apresentar a LoboAds:</i> "O Lobo Sales Agent une o melhor dos dois mundos: tem o cérebro e a educação do seu melhor vendedor, responde em 4 segundos e trabalha 24 horas por dia."`,
-
-      // Slide 4
-      `<b>SLIDE 4 — DEMO AO VIVO DO WHATSAPP:</b><br/>
-      • <i>O que falar:</i> "Olha aqui na tela como é a conversa real. Repare nesses três detalhes que ninguém no mercado tem:"<br/>
-      1. O cliente manda áudio com sotaque, barulho de rua, e ele entende 100% da pergunta.<br/>
-      2. Ele não manda um textão gigante que dá preguiça de ler. Ele quebra em mensagens curtas, igual uma pessoa digitando.<br/>
-      3. Ele conhece a sua loja física, sabe os bairros da cidade (Tapanã, Marambaia, etc.) e dá frete grátis conforme a regra da sua empresa.<br/>
-      • <i>Se o cliente duvidar:</i> Faça o teste ao vivo no celular dele agora mesmo!`,
-
-      // Slide 5
-      `<b>SLIDE 5 — METODOLOGIA SDR & CLOSER:</b><br/>
-      • <i>O que falar:</i> "Ele não é um robô passivo de FAQ. Ele foi treinado com o método comercial de vendas consultivas:"<br/>
-      • Acolhe com carinho -> Pergunta o que a pessoa precisa -> Apresenta o modelo certo -> Dá as condições no Pix à vista ou em até 10x sem juros -> E convida para fechar ou vir na loja tomar um café."`,
-
-      // Slide 6
-      `<b>SLIDE 6 — CALCULADORA INTERATIVA DE ROI:</b><br/>
-      • <i>O que falar:</i> "Fulano, vamos fazer uma conta rápida aqui na tela com os números da sua loja:"<br/>
-      • (Arraste os sliders com o cliente olhando).<br/>
-      • "Se você recebe 300 pessoas por mês e seu produto custa R$ 1.800, você está perdendo cerca de R$ 81.000,00 por mês em vendas que escapam pelo WhatsApp."<br/>
-      • <i>O Fechamento da Lógica:</i> "Se o nosso sistema recuperar APENAS 2 vendas dessas 45 que você já está perdendo todo mês... ele já botou R$ 3.600 de lucro no seu bolso e se pagou sozinho!"`,
-
-      // Slide 7
-      `<b>SLIDE 7 — OS PLANOS & PACOTES:</b><br/>
-      • <i>O que falar:</i> "Para a sua operação hoje, o plano mais indicado é o <b>Plano Pro Vendas</b>."<br/>
-      • "Você não precisa se preocupar com servidor, inteligência, nada. Nós fazemos o levantamento do seu catálogo, cadastramos as regras de desconto, treinamos o agente com a sua voz e entregamos 100% pronto em 7 dias."`,
-
-      // Slide 8
-      `<b>SLIDE 8 — O FECHAMENTO IMEDIATO:</b><br/>
-      • <i>O que falar:</i> "Como estamos abrindo as primeiras vagas para este segmento específico na cidade, eu quero te fazer uma proposta de pioneirismo:"<br/>
-      • "Eu tiro 50% da taxa de implantação para a gente fechar agora, e minha equipe técnica vai acompanhar o seu WhatsApp todos os dias nas próximas duas semanas até você ver as primeiras vendas acontecendo."<br/>
-      • <i>Pergunta de Fechamento:</i> "Vamos assinar a ordem de início para ligar o seu vendedor 24h já nesta semana?"`
-    ];
 
     function updateSlide() {
       slides.forEach((s, idx) => {
@@ -692,8 +612,6 @@
       const progressPercent = ((currentSlide + 1) / totalSlides) * 100;
       document.getElementById('progressBar').style.width = progressPercent + '%';
 
-      // Atualiza o conteúdo do modal de notas
-      document.getElementById('notesContent').innerHTML = presenterNotes[currentSlide] || "Sem anotações específicas para este slide.";
     }
 
     function nextSlide() {
@@ -718,10 +636,7 @@
         prevSlide();
       } else if (e.key.toLowerCase() === 'f') {
         toggleFullscreen();
-      } else if (e.key.toLowerCase() === 'n') {
-        toggleNotesModal();
       } else if (e.key === 'Escape') {
-        document.getElementById('notesModal').classList.add('hidden');
       }
     });
 
@@ -731,11 +646,6 @@
       } else {
         document.exitFullscreen().catch(() => {});
       }
-    }
-
-    function toggleNotesModal() {
-      const modal = document.getElementById('notesModal');
-      modal.classList.toggle('hidden');
     }
 
     // Calculadora Interativa de ROI
