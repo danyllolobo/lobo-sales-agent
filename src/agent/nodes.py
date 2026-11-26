@@ -59,6 +59,7 @@ from src.core.schemas import (
     Provider,
     Segment,
     StandardTag,
+    effective_sales_intensity,
     extract_spoken_name,
     sanitize_whatsapp_formatting,
     utcnow,
@@ -177,7 +178,7 @@ class _TriggerHandoffArgs(BaseModel):
         default=HandoffReason.OTHER,
         description=(
             "Motivo da transferência humana: 'customer_request', 'unknown_answer', "
-            "'discount_negotiation', 'clinical_emergency', 'price_unavailable' ou 'technical_failure'."
+            "'discount_negotiation', 'clinical_emergency', 'price_unavailable', 'qualified_closer_ready' ou 'technical_failure'."
         ),
     )
     conversation_summary: str = Field(
@@ -587,15 +588,40 @@ class DeterministicSalesChatModel(BaseChatModel):
 
         return self._synthesize_from_tools(user_text, sys_text, trailing_tools)
 
+    @staticmethod
+    def _extract_lead_name_from_sys(sys_text: str) -> str:
+        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*([^.\n]+)\.", sys_text)
+        raw = lead_name_match.group(1).strip() if lead_name_match else ""
+        raw = re.sub(r"\s*\([^)]*\)$", "", raw).strip()
+        if raw.lower() in ("não informado", "nao informado", "lead playground"):
+            return ""
+        return raw
+
+    @staticmethod
+    def _prompt_tactical_context(sys_text: str) -> tuple[str, int, str | None]:
+        """Extrai `(conduct_mode, name_ask_count, company_name)` do System Prompt."""
+        m_cond = re.search(r"(?m)^-\s*modo_conduta_turno:\s*([a-z0-9_]+)", sys_text)
+        conduct = m_cond.group(1).strip() if m_cond else "discover_consultative"
+        m_cnt = re.search(r"(?:name_ask_count=)(\d+)", sys_text)
+        ask_count = int(m_cnt.group(1)) if m_cnt else 0
+        m_comp = re.search(r"empresa \*+([^*]+?)\*+", sys_text)
+        company = m_comp.group(1).strip() if m_comp else None
+        return conduct, ask_count, company
+
     def _plan_tool_calls(self, user_text: str, sys_text: str) -> list[dict[str, Any]]:
         norm = f" {normalize_text(user_text)} "
         calls: list[dict[str, Any]] = []
+        conduct_mode, _, _ = self._prompt_tactical_context(sys_text)
 
         def add_call(name: str, args: dict[str, Any]) -> None:
             if not self.bound_tool_names or name in self.bound_tool_names:
                 calls.append({"name": name, "args": args, "id": f"call_{uuid.uuid4().hex[:10]}"})
 
-        # 0. Objeção de preço ("Achei caro", "Tá caro") ou encerramento por incompatibilidade (ex.: só Unimed / outra especialidade)
+        # 0. Abertura sem nome confirmado e sem pergunta objetiva -> pergunta apenas o nome primeiro
+        if conduct_mode in ("ask_name_only", "graceful_discard_lost"):
+            return calls
+
+        # 0b. Objeção de preço ("Achei caro", "Tá caro") ou encerramento por incompatibilidade (ex.: só Unimed / outra especialidade)
         if self._is_price_objection(norm) or self._is_not_fit_or_lost_closure(norm):
             return calls
 
@@ -849,9 +875,10 @@ class DeterministicSalesChatModel(BaseChatModel):
 
     def _discovery_reply(self, user_text: str, sys_text: str) -> str:
         norm = f" {normalize_text(user_text)} "
+        conduct_mode, name_ask_count, company_from_sys = self._prompt_tactical_context(sys_text)
 
         # 0. Despedida/desqualificação elegante quando o lead só quer convênio/Unimed ou especialidade não atendida
-        if self._is_not_fit_or_lost_closure(norm):
+        if conduct_mode == "graceful_discard_lost" or self._is_not_fit_or_lost_closure(norm):
             if any(
                 s in norm
                 for s in ("neuropediatra", "endocrinologista", "fonoaudiologo", "fonoaudiologa", "terapeuta ocupacional")
@@ -898,11 +925,30 @@ class DeterministicSalesChatModel(BaseChatModel):
                 "ver também nossa linha de espuma com ótimo custo-benefício?"
             )
 
-        # 2. Reconhecimento de Lead Recorrente ("returning_contact=sim")
-        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*([^.\n]+)\.", sys_text)
-        lead_name = lead_name_match.group(1).strip() if lead_name_match else ""
-        if lead_name.lower() in ("não informado", "nao informado", "lead playground"):
-            lead_name = ""
+        # 2. Reconhecimento de Lead Recorrente ("returning_contact=sim") e Fluxo "Nome Primeiro"
+        lead_name = self._extract_lead_name_from_sys(sys_text)
+
+        # Turno 1 sem nome confirmado e abertura ampla -> pergunta EXCLUSIVAMENTE 1 pergunta (o nome)
+        if conduct_mode == "ask_name_only" and not lead_name and name_ask_count == 0:
+            company = company_from_sys or "nossa equipe"
+            return f"Oi! Tudo bem por aqui 😊 Aqui é da {company}, como posso te chamar?"
+
+        already_greeted = "ja_cumprimentado_nesta_sessao=sim" in sys_text
+        if already_greeted and lead_name and "name_confirmed=sim" in sys_text and len(user_text.split()) <= 5:
+            size_match = re.search(r"\btamanho=([^,\n\)|]+)", sys_text)
+            if "segmento: `mattress`" in sys_text:
+                if size_match:
+                    sz = size_match.group(1).strip()
+                    return (
+                        f"Prazer, {lead_name}! 😊 Vi aqui que você tá vendo opção no {sz}. "
+                        "Quer que eu veja as opções a pronta-entrega em estoque ou preparamos uma cotação certinha pra você?"
+                    )
+                return (
+                    f"Prazer, {lead_name}! 😊 Qual medida de colchão você tá procurando hoje?"
+                )
+            if "segmento: `psychology`" in sys_text:
+                return f"Prazer, {lead_name}! 😊 Como posso te acolher hoje?"
+            return f"Prazer, {lead_name}! 😊 Em que posso te ajudar agora?"
 
         is_returning = "returning_contact=sim" in sys_text or (
             "(recorrente)" in sys_text and "returning_contact=nao" not in sys_text
@@ -919,7 +965,12 @@ class DeterministicSalesChatModel(BaseChatModel):
         )
         has_ad_context = "Origem do lead: Anúncio" in sys_text or "origem_anuncio=meta_ads" in sys_text
 
+        can_ask_name = (not lead_name and name_ask_count == 0)
+        ask_name_clause = " Como posso te chamar?" if can_ask_name else ""
+
         if is_booking_request:
+            if not lead_name and name_ask_count == 0:
+                return "Oi! Tudo bem por aqui 😊 Vamos organizar seu agendamento sim, antes como posso te chamar?"
             if "segmento: `psychology`" in sys_text:
                 return (
                     f"Olá{f', {lead_name}' if lead_name else ''}! Tudo bem? Seja muito bem-vindo(a) à Vizzu Psicologia! 😊 "
@@ -943,13 +994,13 @@ class DeterministicSalesChatModel(BaseChatModel):
 
         if is_returning:
             greeting_name = f", {lead_name}" if lead_name else ""
-            ask_name = "" if lead_name else " Como posso te chamar?"
+            if can_ask_name:
+                return f"Oi{greeting_name}! Que bom falar com você de novo! 😊 Como posso te chamar?"
             return (
-                f"Oi{greeting_name}! Que bom falar com você de novo! 😊{ask_name}\n\n"
+                f"Oi{greeting_name}! Que bom falar com você de novo! 😊\n\n"
                 "Como posso te ajudar hoje?"
             )
 
-        ask_name_clause = "" if lead_name else " Como posso te chamar?"
         if has_ad_context:
             if "segmento: `psychology`" in sys_text:
                 return (
@@ -972,31 +1023,29 @@ class DeterministicSalesChatModel(BaseChatModel):
         if "segmento: `psychology`" in sys_text:
             if any(k in norm for k in ("plano de saude", "convenio", "reembolso", "recibo", "particular")):
                 return (
-                    f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                    f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊\n\n"
                     "Nossos atendimentos são particulares e emitimos recibo detalhado pra você pedir reembolso no seu plano de saúde.\n\n"
-                    "Você busca atendimento pra adulto ou infantil (criança)? E seria pra psicoterapia ou avaliação neuropsicológica?"
+                    "Você busca atendimento pra adulto ou infantil (criança)?"
                 )
             return (
-                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
-                "Pra eu te direcionar da melhor forma: você busca atendimento pra adulto ou infantil (criança)? "
-                "E seria pra psicoterapia ou avaliação neuropsicológica?"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊\n\n"
+                "Pra eu te direcionar da melhor forma: você busca atendimento pra adulto ou infantil (criança)?"
             )
         if "segmento: `pools`" in sys_text:
             return (
-                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊\n\n"
                 "Pra eu preparar seu orçamento: de qual cidade você fala e qual é o espaço aproximado "
                 "disponível no terreno? Se puder mandar foto da área, ajuda bastante!"
             )
         if "segmento: `generic`" in sys_text:
-            name_match = re.search(r"empresa \*+([^*]+?)\*+", sys_text)
-            company = name_match.group(1) if name_match else "nossa empresa"
+            company = company_from_sys or "nossa empresa"
             return (
-                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊{ask_name_clause}\n\n"
+                f"Oi{f', {lead_name}' if lead_name else ''}! Tudo bem? 😊\n\n"
                 f"Aqui na {company}, me conta um pouco sobre o seu negócio: qual é o segmento e qual é o principal "
                 "objetivo comercial hoje?"
             )
         return (
-            f"Oi{f', {lead_name}' if lead_name else ''}! 😊{ask_name_clause}\n\n"
+            f"Oi{f', {lead_name}' if lead_name else ''}! 😊\n\n"
             "Me conta, você tá procurando colchão pra qual medida ou já tem algum modelo em mente?"
         )
 
@@ -1049,10 +1098,8 @@ class DeterministicSalesChatModel(BaseChatModel):
                     )
 
         norm = f" {normalize_text(user_text)} "
-        lead_name_match = re.search(r"(?m)^-\s*Nome do lead:\s*([^.\n]+)\.", sys_text)
-        lead_name = lead_name_match.group(1).strip() if lead_name_match else ""
-        if lead_name.lower() in ("não informado", "nao informado", "lead playground"):
-            lead_name = ""
+        conduct_mode, name_ask_count, _ = self._prompt_tactical_context(sys_text)
+        lead_name = self._extract_lead_name_from_sys(sys_text)
 
         has_ad_context = (
             "Origem do lead: Anúncio" in sys_text
@@ -1067,26 +1114,24 @@ class DeterministicSalesChatModel(BaseChatModel):
         )
 
         already_greeted = "ja_cumprimentado_nesta_sessao=sim" in sys_text
+        asking_name_this_turn = (conduct_mode == "ack_and_ask_name" and not lead_name and name_ask_count == 0)
         if already_greeted:
             if lead_name and any(k in norm for k in ("me chamo", "meu nome", "sou a ", "sou o ")):
                 greeting = f"Prazer, {lead_name}! 😊"
             else:
                 greeting = ""
         elif has_ad_context:
-            ask_name_ad = "" if lead_name else " Como posso te chamar?"
             if "segmento: `mattress`" in sys_text:
                 greeting = (
                     f"Oi{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a) à Companhia dos Sonhos! 😊 "
-                    f"Temos várias opções a pronta-entrega aqui na loja da *Tavares Bastos (Marambaia)*!{ask_name_ad}"
+                    "Temos várias opções a pronta-entrega aqui na loja da *Tavares Bastos (Marambaia)*!"
                 )
             else:
-                greeting = (
-                    f"Oi{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a)! 😊{ask_name_ad}"
-                )
+                greeting = f"Oi{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a)! 😊"
         elif is_returning and lead_name:
             greeting = f"Oi, {lead_name}! Que bom falar com você de novo! 😊"
         elif not lead_name:
-            greeting = "Oi, tudo bem? 😊 Como posso te chamar?"
+            greeting = "Oi, tudo bem por aqui! 😊" if asking_name_this_turn else "Oi! 😊"
         else:
             greeting = f"Oi, {lead_name}! Tudo bem? 😊"
 
@@ -1193,7 +1238,7 @@ class DeterministicSalesChatModel(BaseChatModel):
                             closing_question = "Quantos aninhos tem o seu filho(a)?"
                         else:
                             closing_question = "Para quem seria a avaliação e qual é a idade?"
-                    if not lead_name and "como posso te chamar" not in greeting.lower():
+                    if not lead_name and name_ask_count == 0 and not asking_name_this_turn and "como posso te chamar" not in greeting.lower():
                         closing_question += " A propósito, como posso te chamar?"
                 elif (
                     "segmento: `mattress`" in sys_text
@@ -1416,7 +1461,11 @@ class DeterministicSalesChatModel(BaseChatModel):
                     f"✅ Agendamento confirmado pra *{service_name}* em {label}! Te esperamos lá."
                 )
 
-        if closing_question:
+        if asking_name_this_turn and not any(
+            p.get("tool") in ("check_available_slots", "create_booking") for p in payloads
+        ):
+            parts.append("Antes de seguirmos, como posso te chamar?")
+        elif closing_question:
             parts.append(closing_question)
         elif not parts:
             parts.append("Como posso te ajudar hoje?")
@@ -1457,15 +1506,19 @@ class DeterministicSalesChatModel(BaseChatModel):
                 and all(not r.get("in_stock", True) for r in p["data"]["results"])
                 for p in payloads
             )
+            only_location_info = (
+                len(payloads) == 1
+                and payloads[0].get("tool") == "get_business_info"
+                and (payloads[0].get("data") or {}).get("info_type") == "location"
+            )
             if any_out_of_stock:
                 parts.append(
                     "Quer que eu veja a previsão de reposição com a fábrica ou prefere conhecer as opções a pronta-entrega no casal?"
                 )
+            elif only_location_info:
+                parts.append("Quer dar uma passada lá pra conhecer de perto ou prefere que eu veja a entrega pro seu bairro?")
             elif "segmento: `psychology`" in sys_text:
-                ask_tail = " A propósito, como posso te chamar?" if not lead_name and "como posso te chamar" not in greeting.lower() else ""
-                parts.append(
-                    f"Quer que eu veja os horários disponíveis pra gente agendar ou ficou alguma dúvida?{ask_tail}"
-                )
+                parts.append("Quer que eu veja os horários disponíveis pra gente agendar ou ficou alguma dúvida?")
             elif "segmento: `generic`" in sys_text:
                 parts.append("Quer agendar uma reunião rápida de diagnóstico pra montarmos o plano ideal?")
             elif "segmento: `mattress`" in sys_text:
@@ -1567,20 +1620,26 @@ def _extract_last_user_text(state: AgentState) -> str:
     return ""
 
 
+def _text_asks_for_name(text: str | None) -> bool:
+    if not text:
+        return False
+    txt = normalize_text(text)
+    return any(
+        k in txt
+        for k in (
+            "como posso te chamar",
+            "qual e o seu nome",
+            "qual o seu nome",
+            "seu nome",
+            "com quem eu falo",
+        )
+    )
+
+
 def _last_ai_asked_for_name(messages: list[BaseMessage]) -> bool:
     for msg in reversed(messages):
         if isinstance(msg, AIMessage):
-            txt = normalize_text(_extract_ai_text(msg.content))
-            return any(
-                k in txt
-                for k in (
-                    "como posso te chamar",
-                    "qual e o seu nome",
-                    "qual o seu nome",
-                    "seu nome",
-                    "com quem eu falo",
-                )
-            )
+            return _text_asks_for_name(_extract_ai_text(msg.content))
     return False
 
 
@@ -1739,12 +1798,19 @@ class AgentNodes:
                 logger.warning("Não foi possível consultar is_human_active no CRM: %s", type(exc).__name__)
 
         # 4. Atualiza metadados do lead a partir do lote e identifica Lead Novo vs. Lead Recorrente
+        if lead.status is LeadStatus.NURTURING:
+            lead.status = LeadStatus.IN_PROGRESS
+            lead.tags = [t for t in lead.tags if t != StandardTag.NURTURING.value]
+            for fu_k in ("followup_count", "last_followup_at", "last_followup_strategy", "followup_cancelled"):
+                lead.attributes.pop(fu_k, None)
+
         was_returning = (
             lead.status is not LeadStatus.NEW
             or bool(lead.tags)
             or any(isinstance(m, AIMessage) for m in (state.get("messages") or []))
         )
         lead.attributes["returning_contact"] = "sim" if was_returning else "nao"
+        lead.attributes.setdefault("name_ask_count", "0")
         lead.touch()
         if lead.status is LeadStatus.NEW:
             lead.status = LeadStatus.IN_PROGRESS
@@ -1774,19 +1840,68 @@ class AgentNodes:
                         lead.attributes["_ad_title"] = str(ad_meta["ad_title"])[:160]
 
         user_text = _extract_last_user_text(state)
-        spoken_name = extract_spoken_name(
-            user_text,
-            asked_for_name=_last_ai_asked_for_name(state.get("messages") or []),
+        all_msgs = list(state.get("messages") or [])
+        prior_messages = (
+            all_msgs[:-1]
+            if all_msgs and isinstance(all_msgs[-1], HumanMessage) and _extract_ai_text(all_msgs[-1].content) == user_text
+            else all_msgs
         )
+        neighborhoods = tenant.delivery.neighborhoods
+        known_cities = [c for z in tenant.delivery.zones for c in z.cities]
+        try:
+            name_ask_count = int(lead.attributes.get("name_ask_count") or 0)
+        except (TypeError, ValueError):
+            name_ask_count = 0
+
+        asked_recently = _last_ai_asked_for_name(prior_messages)
+        asked_for_name_flag = asked_recently
+        if not asked_for_name_flag and not lead.name and name_ask_count >= 1:
+            preview_attrs = extract_lead_attributes(
+                user_text,
+                segment=tenant.tenant.segment,
+                neighborhoods=neighborhoods,
+                known_cities=known_cities,
+            )
+            if (
+                not preview_attrs
+                and "?" not in user_text
+                and 1 <= len(user_text.split()) <= 3
+                and not _has_scheduling_signal(user_text)
+            ):
+                asked_for_name_flag = True
+
+        spoken_name = extract_spoken_name(user_text, asked_for_name=asked_for_name_flag)
         if spoken_name:
             lead.name = spoken_name
             lead.attributes["name_confirmed"] = "sim"
-        decision = self._jev.analyze(
+
+        recent_conversation: list[dict[str, str]] = []
+        for m in prior_messages[-8:]:
+            content_str = _extract_ai_text(getattr(m, "content", ""))
+            if not content_str:
+                continue
+            if isinstance(m, HumanMessage):
+                recent_conversation.append({"from": "lead", "text": content_str[:400]})
+            elif isinstance(m, AIMessage) and not getattr(m, "tool_calls", None):
+                recent_conversation.append({"from": "agent", "text": content_str[:400]})
+
+        decision = await self._jev.analyze_async(
             user_text,
             segment=tenant.tenant.segment,
-            neighborhoods=tenant.delivery.neighborhoods,
-            known_cities=[c for z in tenant.delivery.zones for c in z.cities],
+            neighborhoods=neighborhoods,
+            known_cities=known_cities,
+            lead_name_known=bool(lead.name),
+            name_ask_count=name_ask_count,
+            sales_intensity=effective_sales_intensity(tenant.tenant),
+            recent_conversation=recent_conversation,
+            known_attributes=lead.attributes,
+            has_prior_ai_turns=any(isinstance(m, AIMessage) for m in prior_messages),
         )
+        lead.attributes["_jev_temperature"] = f"{decision.temperature:.1f}"
+        lead.attributes["_jev_sentiment"] = decision.sentiment
+        lead.attributes["_jev_conduct"] = decision.conduct_mode
+        lead.attributes["_jev_source"] = decision.source
+
         if decision.extracted_attributes:
             lead.attributes.update(decision.extracted_attributes)
             if decision.extracted_attributes.get("origem_anuncio") == "meta_ads" and not lead.source:
@@ -1800,17 +1915,19 @@ class AgentNodes:
         }
 
         if decision.immediate_handoff and decision.handoff_reason is not None:
+            if decision.handoff_reason is HandoffReason.CLINICAL_EMERGENCY:
+                suggested_act = "Contato imediato de crise."
+            elif decision.handoff_reason is HandoffReason.QUALIFIED_CLOSER_READY:
+                suggested_act = "Assumir fechamento comercial imediato (confirmar pagamento e concluir pedido)."
+            else:
+                suggested_act = "Assumir atendimento no WhatsApp."
             updates.update(
                 {
                     "current_stage": ConversationStage.HANDOFF,
                     "human_handoff_requested": True,
                     "handoff_reason": decision.handoff_reason.value,
                     "handoff_summary": f"{decision.summary} Mensagem do cliente: {user_text[:400]}",
-                    "handoff_suggested_action": (
-                        "Contato imediato de crise."
-                        if decision.handoff_reason is HandoffReason.CLINICAL_EMERGENCY
-                        else "Assumir atendimento no WhatsApp."
-                    ),
+                    "handoff_suggested_action": suggested_act,
                 }
             )
         else:
@@ -1868,6 +1985,7 @@ class AgentNodes:
             now=self._clock(),
             history=prior_history,
             effective_model=active_model_name,
+            jev_decision=state.get("jev_decision"),
         )
         if not history or not isinstance(history[-1], HumanMessage):
             if user_text:
@@ -2122,12 +2240,23 @@ class AgentNodes:
                 "reply_text": None,
             }
 
-        # Detecta encerramento/desqualificação cordial da conversa (TAREFA 6) e cancela o Follow-up
+        # Contabiliza pergunta pelo nome (Fluxo Nome Primeiro / Anti-Perseguição)
+        if not lead.name and final_ai_text and _text_asks_for_name(final_ai_text):
+            try:
+                prev_asks = int(lead.attributes.get("name_ask_count") or 0)
+            except (TypeError, ValueError):
+                prev_asks = 0
+            lead.attributes["name_ask_count"] = str(prev_asks + 1)
+
+        # Detecta encerramento/desqualificação ou rejeição explícita (Perdido) e cancela o Follow-up
+        jev_conduct = (state.get("jev_decision") or {}).get("conduct_mode")
         closure_status = self._detect_conversation_closure(user_text, final_ai_text)
-        if closure_status is not None:
-            lead.status = closure_status
+        if jev_conduct == "graceful_discard_lost" or closure_status is not None:
+            target_status = closure_status or LeadStatus.CLOSED_LOST
+            lead.status = target_status
+            lead.add_tag(StandardTag.LOST)
             lead.attributes["followup_cancelled"] = "true"
-            lead.attributes["followup_cancelled_reason"] = closure_status.value
+            lead.attributes["followup_cancelled_reason"] = target_status.value
             lead.attributes["followup_cancelled_at"] = self._clock().isoformat()
             for fu_k in ("followup_count", "last_followup_at", "last_followup_strategy"):
                 lead.attributes.pop(fu_k, None)

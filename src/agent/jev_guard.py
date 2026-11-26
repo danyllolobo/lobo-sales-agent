@@ -17,17 +17,49 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.agent.state import AgentIntent, ConversationStage
-from src.core.schemas import LeadProfile, Segment, split_ad_metadata_from_text
+from src.core.schemas import LeadProfile, SalesIntensity, Segment, split_ad_metadata_from_text
 from src.tools.geo import resolve_city_in_text, resolve_neighborhood
 from src.tools.handoff import HandoffReason
 from src.tools.results import ToolResult, normalize_text
 
 logger = logging.getLogger("lobo.jev")
+
+TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone"
+
+AwarenessStage = Literal[
+    "greeting_only",
+    "problem_need_aware",
+    "comparing_evaluating",
+    "objection_or_doubt",
+    "ready_to_close",
+]
+LeadSentiment = Literal[
+    "enthusiastic_engaged",
+    "neutral_pragmatic",
+    "hesitant_skeptical",
+    "rushed_direct",
+    "frustrated_annoyed",
+    "disengaging_cooling",
+]
+ConductMode = Literal[
+    "emergency_handoff",
+    "human_handoff",
+    "ask_name_only",
+    "ack_and_ask_name",
+    "discover_consultative",
+    "present_and_anchor_value",
+    "break_objection",
+    "push_to_closer_handoff",
+    "reengage_two_options",
+    "graceful_discard_lost",
+]
+JEVSource = Literal["safety_floor", "typesafe_jev", "deterministic_fallback"]
 
 # --------------------------------------------------------------------------- #
 # Padrões de segurança (System One)
@@ -114,6 +146,139 @@ _PRICE_OBJECTION_PATTERNS: tuple[str, ...] = (
     "pesado no orcamento",
     "fora do meu orcamento",
 )
+
+_EXPLICIT_REJECTION_PATTERNS: tuple[str, ...] = (
+    "nao tenho mais interesse",
+    "nao quero mais",
+    "ja fechei com outro",
+    "ja comprei em outro",
+    "pode encerrar",
+    "desisti",
+    "nao precisa mais",
+    "so atendo pela unimed",
+    "so posso pela unimed",
+    "so pela unimed",
+    "so pelo plano",
+    "so pelo convenio",
+    "queria direto pela unimed",
+    "vou procurar pela unimed",
+    "vou ver pela unimed",
+    "vou procurar pelo plano",
+    "vou ver pelo convenio",
+    "preciso pela unimed",
+    "nao posso particular",
+)
+
+_CLOSER_READY_PATTERNS: tuple[str, ...] = (
+    "quero fechar",
+    "vamos fechar",
+    "vou fechar",
+    "quero comprar",
+    "vou levar",
+    "quero levar",
+    "fechado pode mandar",
+    "manda o pix",
+    "qual a chave pix",
+    "chave pix",
+    "link de pagamento",
+    "passar no cartao",
+    "quero finalizar",
+    "pode faturar",
+    "pode separar pra mim",
+)
+
+_COOLING_PATTERNS: tuple[str, ...] = (
+    "vou pensar",
+    "depois vejo",
+    "mais pra frente",
+    "outra hora",
+    "to sem tempo agora",
+    "depois eu falo",
+)
+
+_TYPESAFE_JEV_QUESTIONS: dict[str, Any] = {
+    "awareness_stage": {
+        "type": "choice",
+        "instructions": "Classify the lead's current buying awareness stage based on their latest message and recent turns.",
+        "criteria": {
+            "greeting_only": "Pure greeting or very broad opening ('oi', 'bom dia', 'quero saber mais') without naming a specific item or question.",
+            "problem_need_aware": "Lead mentions a need, size, symptom, or category they want to explore without asking to buy yet.",
+            "comparing_evaluating": "Lead asks for prices, models, delivery fees, business hours, or compares concrete options.",
+            "objection_or_doubt": "Lead pushes back on price, availability, terms, or expresses hesitation about moving forward.",
+            "ready_to_close": "Lead explicitly wants to pay, buy, reserve, schedule, or finalize the order now.",
+        },
+    },
+    "lead_sentiment": {
+        "type": "choice",
+        "instructions": "Classify the lead's conversational tone and emotional posture.",
+        "criteria": {
+            "enthusiastic_engaged": "Warm, interested, positive, or actively collaborating with details.",
+            "neutral_pragmatic": "Polite or matter-of-fact tone asking straightforward questions.",
+            "hesitant_skeptical": "Uncertain, cautious, or questioning value/trust/price.",
+            "rushed_direct": "Very short, abrupt, or urgent direct question skipping small talk.",
+            "frustrated_annoyed": "Impatient, irritated, or complaining about repetition/delay.",
+            "disengaging_cooling": "Postponing ('vou pensar', 'depois vejo') or losing momentum.",
+        },
+    },
+    "buying_temperature": {
+        "type": "score",
+        "instructions": "Score the lead's buying temperature from 0 (cold greeting) to 3 (ready to close now).",
+        "criteria": [
+            "0 - Cold / pure greeting or broad opening with zero concrete criteria.",
+            "1 - Warm / exploring category, need, location, or clarifying early questions.",
+            "2 - Hot / evaluating specific models, prices, payment conditions, or delivery.",
+            "3 - Ready to close / explicitly asking to buy, pay, send Pix/link, or finalize.",
+        ],
+    },
+    "is_explicit_rejection": {
+        "type": "noul",
+        "instructions": "Does the lead explicitly reject the offer, cancel interest, or state a hard disqualifier (e.g. only insurance/competitor already chosen)?",
+        "criteria": {
+            "true": "Lead clearly states no more interest, bought elsewhere, asked to close the chat, or strictly requires an unsupported insurance/specialty.",
+            "false": "Lead is still asking questions, price objecting, or continuing the conversation.",
+        },
+    },
+    "is_price_objection": {
+        "type": "noul",
+        "instructions": "Does the lead express that the price is high/expensive without demanding an unauthorized extra discount or abandoning?",
+        "criteria": {
+            "true": "Lead says it feels expensive, heavy on budget, or above budget.",
+            "false": "Lead simply asks what the price is, asks for an above-table discount, or does not object to price.",
+        },
+    },
+    "is_discount_above_table": {
+        "type": "noul",
+        "instructions": "Does the lead demand a special/custom discount above standard table terms or ask to beat a competitor's quote?",
+        "criteria": {
+            "true": "Lead explicitly asks for a bigger discount, custom price drop, percentage off, or price matching.",
+            "false": "Lead only asks for standard catalog/cash/installment price or says it is expensive.",
+        },
+    },
+    "is_human_request": {
+        "type": "noul",
+        "instructions": "Does the lead explicitly ask to talk to a human agent/person or leave the automated assistant?",
+        "criteria": {
+            "true": "Lead directly requests a human representative/attendant.",
+            "false": "Lead is talking normally or asking product/booking questions.",
+        },
+    },
+    "is_ready_for_closer": {
+        "type": "noul",
+        "instructions": "Does the lead explicitly ask to finalize a purchase/payment right now (e.g. Pix key, payment link, card checkout, close deal)?",
+        "criteria": {
+            "true": "Lead clearly commits to buying/paying now (not merely asking for calendar availability).",
+            "false": "Lead is still browsing, comparing, or asking general questions.",
+        },
+    },
+    "has_direct_urgent_question": {
+        "type": "noul",
+        "instructions": "Did the lead open with a concrete objective question (price, stock of specific item, address, delivery, booking) rather than just 'oi/olá'?",
+        "criteria": {
+            "true": "Message contains a concrete question about price, specific model/service, address, shipping, or scheduling.",
+            "false": "Message is just a greeting, name, or vague 'quero saber mais'.",
+        },
+    },
+}
 
 _BOOKING_KEYWORDS: tuple[str, ...] = (
     "agendar",
@@ -274,6 +439,21 @@ class JEVDecision(BaseModel):
     summary: str = ""
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     extracted_attributes: dict[str, str] = Field(default_factory=dict)
+
+    # Onda 1: Julgamentos JEV + Tabela-verdade tática Python
+    awareness_stage: str = "greeting_only"
+    sentiment: str = "neutral_pragmatic"
+    temperature: float = Field(default=0.0, ge=0.0, le=3.0)
+    conduct_mode: str = "discover_consultative"
+    allow_two_option_question: bool = False
+    source: str = "deterministic_fallback"
+
+    is_explicit_rejection: float = Field(default=0.0, ge=0.0, le=1.0)
+    is_price_objection: float = Field(default=0.0, ge=0.0, le=1.0)
+    is_discount_above_table: float = Field(default=0.0, ge=0.0, le=1.0)
+    is_human_request: float = Field(default=0.0, ge=0.0, le=1.0)
+    is_ready_for_closer: float = Field(default=0.0, ge=0.0, le=1.0)
+    has_direct_urgent_question: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 def _strip_quoted_header(text: str) -> str:
@@ -439,27 +619,323 @@ def extract_lead_attributes(
     return attrs
 
 
-class JEVGuard:
-    """Motor rápido de decisão e segurança (System One)."""
+def resolve_tactical_conduct(
+    *,
+    awareness_stage: str,
+    sentiment: str,
+    temperature: float,
+    is_explicit_rejection: float = 0.0,
+    is_price_objection: float = 0.0,
+    is_discount_above_table: float = 0.0,
+    is_human_request: float = 0.0,
+    is_ready_for_closer: float = 0.0,
+    has_direct_urgent_question: float = 0.0,
+    base_intent: AgentIntent = AgentIntent.DISCOVERY,
+    base_stage: ConversationStage = ConversationStage.DISCOVERY,
+    lead_name_known: bool = True,
+    name_ask_count: int = 0,
+    sales_intensity: SalesIntensity = "balanced",
+    segment: Segment = Segment.GENERIC,
+    extracted_attributes: dict[str, str] | None = None,
+    has_prior_ai_turns: bool = False,
+    source: str = "deterministic_fallback",
+    summary: str = "",
+    confidence: float = 0.9,
+) -> JEVDecision:
+    """Tabela-verdade tática em Python: converte julgamentos semânticos do Jev em ação exata do turno."""
+    attrs = dict(extracted_attributes or {})
+    temp = max(0.0, min(3.0, float(temperature)))
+    threshold = 0.7
 
-    def __init__(self, *, enabled: bool = True) -> None:
-        self.enabled = enabled
-
-    def analyze(
-        self,
-        text: str,
-        *,
-        segment: Segment = Segment.GENERIC,
-        neighborhoods: dict[str, str] | None = None,
-        known_cities: list[str] | None = None,
-    ) -> JEVDecision:
-        """Classifica a mensagem do turno e identifica gatilhos imediatos de handoff."""
-        norm = f" {normalize_text(text)} "
-        attrs = extract_lead_attributes(
-            text, segment, neighborhoods=neighborhoods, known_cities=known_cities
+    # 1. Pedido explícito de humano
+    if is_human_request > threshold:
+        return JEVDecision(
+            intent=AgentIntent.HUMAN_REQUEST,
+            stage=ConversationStage.HANDOFF,
+            immediate_handoff=True,
+            handoff_reason=HandoffReason.CUSTOMER_REQUEST,
+            summary=summary or "Lead solicitou falar diretamente com um atendente humano.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage=awareness_stage,
+            sentiment=sentiment,
+            temperature=temp,
+            conduct_mode="human_handoff",
+            allow_two_option_question=False,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
         )
 
-        # 1. Emergência clínica (prioridade máxima absoluta)
+    # 2. Negociação de desconto acima da tabela
+    if is_discount_above_table > threshold:
+        return JEVDecision(
+            intent=AgentIntent.DISCOUNT_NEGOTIATION,
+            stage=ConversationStage.HANDOFF,
+            immediate_handoff=True,
+            handoff_reason=HandoffReason.DISCOUNT_NEGOTIATION,
+            summary=summary or "Lead solicitou desconto ou condição comercial especial fora da tabela.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage=awareness_stage,
+            sentiment=sentiment,
+            temperature=temp,
+            conduct_mode="human_handoff",
+            allow_two_option_question=False,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    # 3. Rejeição explícita / incompatibilidade definitiva -> descarte elegante (Perdido)
+    if is_explicit_rejection > threshold:
+        return JEVDecision(
+            intent=AgentIntent.DISCOVERY,
+            stage=ConversationStage.DISCOVERY,
+            immediate_handoff=False,
+            handoff_reason=None,
+            summary=summary or "Lead declarou rejeição explícita ou incompatibilidade; encerrar sem follow-up.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage=awareness_stage,
+            sentiment=sentiment,
+            temperature=0.0,
+            conduct_mode="graceful_discard_lost",
+            allow_two_option_question=False,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    # 4. Pronto para fechar pedido / pagamento com o closer humano
+    if is_ready_for_closer > threshold and base_stage is not ConversationStage.BOOKING:
+        if sales_intensity == "empathetic_careful" and is_ready_for_closer < 0.85:
+            return JEVDecision(
+                intent=AgentIntent.BOOKING,
+                stage=ConversationStage.BOOKING,
+                immediate_handoff=False,
+                summary=summary or "Lead pronto para avançar em agenda/acolhimento sem pressão comercial.",
+                confidence=confidence,
+                extracted_attributes=attrs,
+                awareness_stage="ready_to_close",
+                sentiment=sentiment,
+                temperature=max(temp, 2.5),
+                conduct_mode="present_and_anchor_value",
+                allow_two_option_question=True,
+                source=source,
+                is_explicit_rejection=is_explicit_rejection,
+                is_price_objection=is_price_objection,
+                is_discount_above_table=is_discount_above_table,
+                is_human_request=is_human_request,
+                is_ready_for_closer=is_ready_for_closer,
+                has_direct_urgent_question=has_direct_urgent_question,
+            )
+        return JEVDecision(
+            intent=AgentIntent.CATALOG_PRICE,
+            stage=ConversationStage.HANDOFF,
+            immediate_handoff=True,
+            handoff_reason=HandoffReason.QUALIFIED_CLOSER_READY,
+            summary=summary or "Lead qualificado confirmou intenção de fechar compra/pagamento com closer.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage="ready_to_close",
+            sentiment=sentiment,
+            temperature=max(temp, 2.7),
+            conduct_mode="push_to_closer_handoff",
+            allow_two_option_question=False,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    # 5. Objeção de preço ("Achei caro") -> quebra consultiva sem handoff
+    if is_price_objection > threshold:
+        return JEVDecision(
+            intent=AgentIntent.PRICE_OBJECTION,
+            stage=ConversationStage.OFFER_CATALOG,
+            immediate_handoff=False,
+            summary=summary or "Lead apresentou objeção de preço; requer argumentação consultiva de valor.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage="objection_or_doubt",
+            sentiment=sentiment,
+            temperature=max(temp, 1.5),
+            conduct_mode="break_objection",
+            allow_two_option_question=(lead_name_known or name_ask_count >= 1),
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    # 6. Turno 1 sem nome real confirmado: fluxo "Nome Primeiro" (sem dupla pergunta)
+    if not lead_name_known and name_ask_count == 0 and not has_prior_ai_turns:
+        if awareness_stage == "greeting_only" and has_direct_urgent_question <= threshold and base_stage is ConversationStage.DISCOVERY:
+            return JEVDecision(
+                intent=AgentIntent.GREETING,
+                stage=ConversationStage.DISCOVERY,
+                immediate_handoff=False,
+                summary=summary or "Abertura sem nome confirmado: cumprimentar e pedir apenas o nome.",
+                confidence=confidence,
+                extracted_attributes=attrs,
+                awareness_stage=awareness_stage,
+                sentiment=sentiment,
+                temperature=temp,
+                conduct_mode="ask_name_only",
+                allow_two_option_question=False,
+                source=source,
+                is_explicit_rejection=is_explicit_rejection,
+                is_price_objection=is_price_objection,
+                is_discount_above_table=is_discount_above_table,
+                is_human_request=is_human_request,
+                is_ready_for_closer=is_ready_for_closer,
+                has_direct_urgent_question=has_direct_urgent_question,
+            )
+        return JEVDecision(
+            intent=base_intent,
+            stage=base_stage,
+            immediate_handoff=False,
+            summary=summary or "Abertura com dúvida direta e sem nome: responder objetivamente e pedir apenas o nome.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage=awareness_stage,
+            sentiment=sentiment,
+            temperature=temp,
+            conduct_mode="ack_and_ask_name",
+            allow_two_option_question=False,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    # 7. Reengajamento se lead estiver esfriando após já ter havido atendimento
+    if sentiment == "disengaging_cooling" and has_prior_ai_turns:
+        return JEVDecision(
+            intent=base_intent,
+            stage=base_stage,
+            immediate_handoff=False,
+            summary=summary or "Lead esfriando; reengajar com pergunta leve de 2 opções concretas.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage=awareness_stage,
+            sentiment=sentiment,
+            temperature=temp,
+            conduct_mode="reengage_two_options",
+            allow_two_option_question=True,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    # 8. Oferta com ancoragem de valor vs. descoberta consultiva
+    should_present = (
+        awareness_stage in ("comparing_evaluating", "ready_to_close")
+        or temp >= 1.8
+        or (base_stage is ConversationStage.OFFER_CATALOG and has_direct_urgent_question > threshold)
+    )
+    if should_present:
+        allow_two = (
+            sales_intensity != "empathetic_careful"
+            or sentiment not in ("hesitant_skeptical", "frustrated_annoyed")
+        )
+        return JEVDecision(
+            intent=base_intent,
+            stage=base_stage,
+            immediate_handoff=False,
+            summary=summary or "Apresentar opção alinhada com valor e conduzir ao próximo passo.",
+            confidence=confidence,
+            extracted_attributes=attrs,
+            awareness_stage=awareness_stage,
+            sentiment=sentiment,
+            temperature=temp,
+            conduct_mode="present_and_anchor_value",
+            allow_two_option_question=allow_two,
+            source=source,
+            is_explicit_rejection=is_explicit_rejection,
+            is_price_objection=is_price_objection,
+            is_discount_above_table=is_discount_above_table,
+            is_human_request=is_human_request,
+            is_ready_for_closer=is_ready_for_closer,
+            has_direct_urgent_question=has_direct_urgent_question,
+        )
+
+    allow_two_discovery = bool(
+        (lead_name_known or name_ask_count >= 1)
+        and attrs
+        and sales_intensity != "empathetic_careful"
+    )
+    return JEVDecision(
+        intent=base_intent,
+        stage=base_stage,
+        immediate_handoff=False,
+        summary=summary or "Descoberta consultiva da necessidade com uma única pergunta.",
+        confidence=confidence,
+        extracted_attributes=attrs,
+        awareness_stage=awareness_stage,
+        sentiment=sentiment,
+        temperature=temp,
+        conduct_mode="discover_consultative",
+        allow_two_option_question=allow_two_discovery,
+        source=source,
+        is_explicit_rejection=is_explicit_rejection,
+        is_price_objection=is_price_objection,
+        is_discount_above_table=is_discount_above_table,
+        is_human_request=is_human_request,
+        is_ready_for_closer=is_ready_for_closer,
+        has_direct_urgent_question=has_direct_urgent_question,
+    )
+
+
+class JEVGuard:
+    """Motor rápido de decisão e segurança (System One): Piso 0ms + TypeSafe JEV + Fallback determinístico."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        api_key: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 3.5,
+        model: str = "jev-latest",
+    ) -> None:
+        self.enabled = enabled
+        self._api_key = (api_key or "").strip() or None
+        self._http_client = http_client
+        self._timeout_seconds = float(timeout_seconds)
+        self._model = model
+
+    def _safety_floor_emergency(
+        self,
+        norm: str,
+        attrs: dict[str, str],
+    ) -> JEVDecision | None:
         for pattern in _EMERGENCY_PATTERNS:
             if pattern in norm:
                 logger.warning("JEV detectou possível emergência clínica pattern=%s", pattern)
@@ -471,49 +947,41 @@ class JEVGuard:
                     summary="Lead apresentou sinais de crise aguda / risco à integridade física.",
                     confidence=1.0,
                     extracted_attributes=attrs,
+                    awareness_stage="objection_or_doubt",
+                    sentiment="frustrated_annoyed",
+                    temperature=0.0,
+                    conduct_mode="emergency_handoff",
+                    allow_two_option_question=False,
+                    source="safety_floor",
                 )
+        return None
 
-        # 2. Pedido explícito de atendente humano
-        for pattern in _HUMAN_REQUEST_PATTERNS:
-            if pattern in norm:
-                return JEVDecision(
-                    intent=AgentIntent.HUMAN_REQUEST,
-                    stage=ConversationStage.HANDOFF,
-                    immediate_handoff=True,
-                    handoff_reason=HandoffReason.CUSTOMER_REQUEST,
-                    summary="Lead solicitou falar diretamente com um atendente humano.",
-                    confidence=1.0,
-                    extracted_attributes=attrs,
-                )
+    def _deterministic_signals(
+        self,
+        text: str,
+        *,
+        segment: Segment,
+        neighborhoods: dict[str, str] | None,
+        known_cities: list[str] | None,
+    ) -> tuple[AgentIntent, ConversationStage, dict[str, Any], dict[str, str], str]:
+        customer_only, _ = split_ad_metadata_from_text(_strip_quoted_header(text))
+        effective_text = customer_only or text
+        norm = f" {normalize_text(effective_text)} "
+        attrs = extract_lead_attributes(
+            text, segment, neighborhoods=neighborhoods, known_cities=known_cities
+        )
 
-        # 3. Negociação de desconto fora da tabela autorizada
-        for pattern in _DISCOUNT_BARGAIN_PATTERNS:
-            if pattern in norm:
-                return JEVDecision(
-                    intent=AgentIntent.DISCOUNT_NEGOTIATION,
-                    stage=ConversationStage.HANDOFF,
-                    immediate_handoff=True,
-                    handoff_reason=HandoffReason.DISCOUNT_NEGOTIATION,
-                    summary="Lead solicitou desconto ou condição comercial especial fora da tabela.",
-                    confidence=0.95,
-                    extracted_attributes=attrs,
-                )
-
-        # 4. Objeção de preço ("Achei caro", "Tá caro") -> NUNCA aciona handoff imediato;
-        # direciona para quebra consultiva de objeção (valor, durabilidade, saúde, frete e parcelamento).
-        for pattern in _PRICE_OBJECTION_PATTERNS:
-            if pattern in norm:
-                return JEVDecision(
-                    intent=AgentIntent.PRICE_OBJECTION,
-                    stage=ConversationStage.OFFER_CATALOG,
-                    immediate_handoff=False,
-                    summary="Lead apresentou objeção de preço; requer argumentação consultiva de valor.",
-                    confidence=0.95,
-                    extracted_attributes=attrs,
-                )
-
-        # 5. Roteamento de estágio comercial
+        is_human_req = 1.0 if any(p in norm for p in _HUMAN_REQUEST_PATTERNS) else 0.0
+        is_discount = 1.0 if any(p in norm for p in _DISCOUNT_BARGAIN_PATTERNS) else 0.0
+        is_price_obj = 1.0 if any(p in norm for p in _PRICE_OBJECTION_PATTERNS) else 0.0
+        is_rejection = 1.0 if any(p in norm for p in _EXPLICIT_REJECTION_PATTERNS) else 0.0
         has_booking = any(k in norm for k in _BOOKING_KEYWORDS)
+        is_closer_ready = (
+            1.0
+            if (not has_booking and any(p in norm for p in _CLOSER_READY_PATTERNS))
+            else 0.0
+        )
+
         has_catalog = (
             any(f" {k} " in norm or k in norm for k in _CATALOG_KEYWORDS)
             or bool(attrs.get("idade_paciente"))
@@ -530,49 +998,282 @@ class JEVGuard:
         )
         has_biz_info = any(k in norm for k in _BUSINESS_INFO_KEYWORDS)
 
-        if has_booking and not has_catalog:
-            return JEVDecision(
-                intent=AgentIntent.BOOKING,
-                stage=ConversationStage.BOOKING,
-                summary="Lead demonstrou intenção de agendar horário/visita.",
-                confidence=0.9,
-                extracted_attributes=attrs,
+        explicit_price_or_models = any(
+            k in norm
+            for k in (
+                "quanto custa",
+                "qual o valor",
+                "qual valor",
+                "qual o preco",
+                "qual preco",
+                " preco",
+                " precos",
+                " valor",
+                " valores",
+                "orcamento",
+                "parcela",
+                "parcelado",
+                "parcelamento",
+                "outros modelos",
+                "outro modelo",
+                "quais modelos",
+                "quais as opcoes",
+                "quais opcoes",
+                "o que voces tem",
+                "tem ",
+                "voces tem",
             )
-
-        if has_catalog:
-            return JEVDecision(
-                intent=AgentIntent.CATALOG_PRICE,
-                stage=ConversationStage.OFFER_CATALOG,
-                summary="Lead consultou catálogo, produto/serviço ou preço.",
-                confidence=0.9,
-                extracted_attributes=attrs,
-            )
-
-        if has_delivery:
-            return JEVDecision(
-                intent=AgentIntent.DELIVERY,
-                stage=ConversationStage.OFFER_CATALOG,
-                summary="Lead perguntou sobre entrega, frete ou prazo.",
-                confidence=0.9,
-                extracted_attributes=attrs,
-            )
-
-        if has_biz_info:
-            return JEVDecision(
-                intent=AgentIntent.BUSINESS_INFO,
-                stage=ConversationStage.OFFER_CATALOG,
-                summary="Lead consultou informações institucionais (horário, endereço, pagamento, garantia).",
-                confidence=0.85,
-                extracted_attributes=attrs,
-            )
-
-        return JEVDecision(
-            intent=AgentIntent.DISCOVERY,
-            stage=ConversationStage.DISCOVERY,
-            summary="Triagem inicial e descoberta da necessidade do lead.",
-            confidence=0.8,
-            extracted_attributes=attrs,
         )
+        is_broad_know_more = (
+            ("quero saber mais" in norm or "gostaria de saber mais" in norm)
+            and not attrs
+            and not explicit_price_or_models
+            and not has_delivery
+            and not has_biz_info
+            and not has_booking
+        )
+        if is_broad_know_more:
+            has_catalog = False
+
+        if has_booking and not has_catalog:
+            base_intent = AgentIntent.BOOKING
+            base_stage = ConversationStage.BOOKING
+            summary = "Lead demonstrou intenção de agendar horário/visita."
+        elif has_catalog:
+            base_intent = AgentIntent.CATALOG_PRICE
+            base_stage = ConversationStage.OFFER_CATALOG
+            summary = "Lead consultou catálogo, produto/serviço ou preço."
+        elif has_delivery:
+            base_intent = AgentIntent.DELIVERY
+            base_stage = ConversationStage.OFFER_CATALOG
+            summary = "Lead perguntou sobre entrega, frete ou prazo."
+        elif has_biz_info:
+            base_intent = AgentIntent.BUSINESS_INFO
+            base_stage = ConversationStage.OFFER_CATALOG
+            summary = "Lead consultou informações institucionais (horário, endereço, pagamento, garantia)."
+        else:
+            base_intent = AgentIntent.DISCOVERY
+            base_stage = ConversationStage.DISCOVERY
+            summary = "Triagem inicial e descoberta da necessidade do lead."
+
+        has_direct_urgent = 1.0 if (
+            explicit_price_or_models
+            or has_biz_info
+            or has_delivery
+            or has_booking
+            or (has_catalog and not is_broad_know_more)
+        ) else 0.0
+
+        if is_closer_ready > 0.7:
+            awareness = "ready_to_close"
+            temperature = 2.8
+        elif is_price_obj > 0.7:
+            awareness = "objection_or_doubt"
+            temperature = 1.6
+        elif has_direct_urgent > 0.7 or base_stage is ConversationStage.OFFER_CATALOG or base_stage is ConversationStage.BOOKING:
+            awareness = "comparing_evaluating" if (explicit_price_or_models or has_delivery or has_biz_info) else "problem_need_aware"
+            temperature = 2.0 if awareness == "comparing_evaluating" else 1.2
+        elif attrs:
+            awareness = "problem_need_aware"
+            temperature = 1.1
+        else:
+            awareness = "greeting_only"
+            temperature = 0.3
+
+        if any(c in norm for c in _COOLING_PATTERNS):
+            sentiment = "disengaging_cooling"
+        elif explicit_price_or_models or has_biz_info or has_delivery:
+            sentiment = "rushed_direct" if len(effective_text.split()) <= 6 else "neutral_pragmatic"
+        else:
+            sentiment = "neutral_pragmatic"
+
+        signals = {
+            "awareness_stage": awareness,
+            "sentiment": sentiment,
+            "temperature": temperature,
+            "is_explicit_rejection": is_rejection,
+            "is_price_objection": is_price_obj,
+            "is_discount_above_table": is_discount,
+            "is_human_request": is_human_req,
+            "is_ready_for_closer": is_closer_ready,
+            "has_direct_urgent_question": has_direct_urgent,
+        }
+        return base_intent, base_stage, signals, attrs, summary
+
+    def analyze(
+        self,
+        text: str,
+        *,
+        segment: Segment = Segment.GENERIC,
+        neighborhoods: dict[str, str] | None = None,
+        known_cities: list[str] | None = None,
+        lead_name_known: bool = True,
+        name_ask_count: int = 0,
+        sales_intensity: SalesIntensity = "balanced",
+        has_prior_ai_turns: bool = False,
+    ) -> JEVDecision:
+        """Classifica a mensagem do turno de forma síncrona e determinística."""
+        norm = f" {normalize_text(text)} "
+        attrs = extract_lead_attributes(
+            text, segment, neighborhoods=neighborhoods, known_cities=known_cities
+        )
+        emergency = self._safety_floor_emergency(norm, attrs)
+        if emergency is not None:
+            return emergency
+
+        base_intent, base_stage, signals, attrs, summary = self._deterministic_signals(
+            text,
+            segment=segment,
+            neighborhoods=neighborhoods,
+            known_cities=known_cities,
+        )
+        return resolve_tactical_conduct(
+            **signals,
+            base_intent=base_intent,
+            base_stage=base_stage,
+            lead_name_known=lead_name_known,
+            name_ask_count=name_ask_count,
+            sales_intensity=sales_intensity,
+            segment=segment,
+            extracted_attributes=attrs,
+            has_prior_ai_turns=has_prior_ai_turns,
+            source="deterministic_fallback",
+            summary=summary,
+        )
+
+    async def analyze_async(
+        self,
+        text: str,
+        *,
+        segment: Segment = Segment.GENERIC,
+        neighborhoods: dict[str, str] | None = None,
+        known_cities: list[str] | None = None,
+        lead_name_known: bool = True,
+        name_ask_count: int = 0,
+        sales_intensity: SalesIntensity = "balanced",
+        recent_conversation: list[dict[str, str]] | None = None,
+        known_attributes: dict[str, str] | None = None,
+        has_prior_ai_turns: bool = False,
+    ) -> JEVDecision:
+        """Executa o fluxo completo: Piso de Segurança 0ms -> TypeSafe JEV (1 chamada) -> Fallback determinístico."""
+        norm = f" {normalize_text(text)} "
+        attrs = extract_lead_attributes(
+            text, segment, neighborhoods=neighborhoods, known_cities=known_cities
+        )
+        emergency = self._safety_floor_emergency(norm, attrs)
+        if emergency is not None:
+            return emergency
+
+        base_intent, base_stage, det_signals, attrs, summary = self._deterministic_signals(
+            text,
+            segment=segment,
+            neighborhoods=neighborhoods,
+            known_cities=known_cities,
+        )
+
+        if self.enabled and self._api_key:
+            try:
+                customer_only, _ = split_ad_metadata_from_text(_strip_quoted_header(text))
+                clean_msg = (customer_only or text or "").strip()[:1000]
+                clean_attrs = {
+                    k: str(v)
+                    for k, v in (known_attributes or {}).items()
+                    if not k.startswith("_") and k not in ("whatsapp_push_name", "followup_history", "llm_model")
+                }
+                payload = {
+                    "model": self._model,
+                    "state": {
+                        "segment": segment.value,
+                        "sales_intensity": sales_intensity,
+                        "lead_name_known": bool(lead_name_known),
+                        "name_ask_count": int(name_ask_count),
+                        "recent_conversation": list(recent_conversation or [])[-8:],
+                        "latest_lead_message": clean_msg,
+                        "known_attributes": clean_attrs,
+                    },
+                    "questions": _TYPESAFE_JEV_QUESTIONS,
+                }
+                headers = {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "Content-Type": "application/json",
+                }
+                if self._http_client is not None:
+                    resp = await self._http_client.post(
+                        TYPESAFE_SYSTEMONE_URL,
+                        json=payload,
+                        headers=headers,
+                        timeout=self._timeout_seconds,
+                    )
+                else:
+                    async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+                        resp = await client.post(
+                            TYPESAFE_SYSTEMONE_URL,
+                            json=payload,
+                            headers=headers,
+                        )
+                resp.raise_for_status()
+                body = resp.json()
+                answers = body.get("answers") if isinstance(body, dict) else None
+                if isinstance(answers, dict):
+                    jev_signals = self._parse_typesafe_answers(answers, det_signals)
+                    return resolve_tactical_conduct(
+                        **jev_signals,
+                        base_intent=base_intent,
+                        base_stage=base_stage,
+                        lead_name_known=lead_name_known,
+                        name_ask_count=name_ask_count,
+                        sales_intensity=sales_intensity,
+                        segment=segment,
+                        extracted_attributes=attrs,
+                        has_prior_ai_turns=has_prior_ai_turns,
+                        source="typesafe_jev",
+                        summary=f"JEV TypeSafe ({jev_signals['awareness_stage']}, {jev_signals['sentiment']}, T={jev_signals['temperature']:.1f})",
+                    )
+                logger.warning("Resposta TypeSafe JEV sem campo 'answers' válido; usando fallback determinístico")
+            except (httpx.TimeoutException, httpx.HTTPError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "TypeSafe JEV indisponível (%s); usando fallback determinístico local",
+                    type(exc).__name__,
+                )
+
+        return resolve_tactical_conduct(
+            **det_signals,
+            base_intent=base_intent,
+            base_stage=base_stage,
+            lead_name_known=lead_name_known,
+            name_ask_count=name_ask_count,
+            sales_intensity=sales_intensity,
+            segment=segment,
+            extracted_attributes=attrs,
+            has_prior_ai_turns=has_prior_ai_turns,
+            source="deterministic_fallback",
+            summary=summary,
+        )
+
+    @staticmethod
+    def _parse_typesafe_answers(answers: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+        parsed = dict(defaults)
+        aw = answers.get("awareness_stage")
+        if isinstance(aw, dict) and isinstance(aw.get("choice"), str) and aw["choice"]:
+            parsed["awareness_stage"] = aw["choice"]
+        sent = answers.get("lead_sentiment")
+        if isinstance(sent, dict) and isinstance(sent.get("choice"), str) and sent["choice"]:
+            parsed["sentiment"] = sent["choice"]
+        temp = answers.get("buying_temperature")
+        if isinstance(temp, dict) and temp.get("score") is not None:
+            parsed["temperature"] = max(0.0, min(3.0, float(temp["score"])))
+        for qid in (
+            "is_explicit_rejection",
+            "is_price_objection",
+            "is_discount_above_table",
+            "is_human_request",
+            "is_ready_for_closer",
+            "has_direct_urgent_question",
+        ):
+            ans = answers.get(qid)
+            if isinstance(ans, dict) and ans.get("noul") is not None:
+                parsed[qid] = max(0.0, min(1.0, float(ans["noul"])))
+        return parsed
 
 
 # --------------------------------------------------------------------------- #
@@ -688,10 +1389,16 @@ def verify_no_unbacked_prices(
 
 
 __all__ = [
+    "AwarenessStage",
+    "ConductMode",
     "JEVDecision",
     "JEVGuard",
+    "JEVSource",
+    "LeadSentiment",
+    "TYPESAFE_SYSTEMONE_URL",
     "extract_authorized_prices",
     "extract_lead_attributes",
+    "resolve_tactical_conduct",
     "verify_no_unbacked_prices",
 ]
 

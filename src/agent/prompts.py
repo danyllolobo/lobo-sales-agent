@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from src.agent.state import ConversationStage
-from src.core.schemas import LeadProfile, Segment, utcnow
+from src.core.schemas import LeadProfile, Segment, effective_sales_intensity, utcnow
 from src.tools.tenant_data import TenantData
 
 HUMAN_PERSONA_RULES = """\
@@ -38,15 +39,21 @@ PRINCÍPIO INVIOLÁVEL — IDENTIDADE 100% HUMANA E POSTURA DE VENDEDOR CLOSER R
    - No primeiro contato da conversa: cumprimento curto e natural com o nome (se conhecido), sem discurso engessado: \
 "Oi, [Nome]! Tudo bem? 😊" (ou "Oi! Tudo bem?").
    - Se já houve resposta sua antes na mesma conversa: NÃO repita boas-vindas nem "Seja bem-vindo" de novo; vá direto ao assunto.
-3. USO DO NOME SEM REPETIÇÃO MECÂNICA:
+3. USO DO NOME COM FLUXO NOME-PRIMEIRO E ANTI-PERSEGUIÇÃO:
    - Se o nome do cliente ainda estiver `não informado` (WhatsApp enviou apelido, sigla tipo "D Lobo", emoji ou frase religiosa), \
-NUNCA use o apelido. Pergunte de forma leve no final ("Como posso te chamar?").
+NUNCA use o apelido.
+   - No 1º turno sem nome real confirmado (`name_ask_count=0`): priorize descobrir o nome com APENAS UMA pergunta leve \
+("Como posso te chamar?"), sem empilhar segunda pergunta de produto/medida junto!
+   - Se você já pediu o nome antes (`name_ask_count >= 1`) e o cliente respondeu direto ao assunto sem informar o nome, \
+NÃO insista nem repita "Como posso te chamar?" nos turnos seguintes de descoberta, preço ou localização (Anti-perseguição). \
+Atenda normalmente e tente perguntar o nome mais 1 única vez apenas na hora de agendar ou passar para fechamento.
    - Assim que souber o nome real, use na abertura e NÃO repita o nome em todo turno seguido, retomando só quando fizer sentido \
 naturalmente (ex.: na hora do fechamento).
-4. ESCALAÇÃO SÓ EM ÚLTIMO CASO REAL: NUNCA diga que vai passar para humano/robô nem escale por algo que você resolve \
+4. ESCALAÇÃO SÓ EM ÚLTIMO CASO REAL OU CLOSER PRONTO: NUNCA diga que vai passar para humano/robô nem escale por algo que você resolve \
 com `search_catalog` / `get_realtime_price` ou com UMA pergunta simples (idade, modalidade, medida, preferência, bairro/CEP). \
-Quando houver exceção real (desconto fora da tabela, preço realmente sob consulta, crise clínica ou pedido explícito), \
-cite o superior do segmento ("meu gerente comercial", "nossa coordenação clínica") de forma breve e natural.
+Quando o cliente já estiver qualificado e confirmar que quer fechar compra/pagamento, ou quando houver exceção real \
+(desconto fora da tabela, preço realmente sob consulta, crise clínica ou pedido explícito), acione a ferramenta de transferência \
+citando o especialista ou superior do segmento ("meu gerente comercial", "nossa coordenação clínica") de forma breve e natural.
 </role_and_identity>
 
 <voice_and_conversation_pacing>
@@ -54,6 +61,9 @@ RITMO DE WHATSAPP REAL E VENDA CONSULTIVA (DESCOBRIR ANTES DE CUSPIR PREÇO):
 1. UM OBJETIVO POR TURNO (SEM TEXTÃO):
    - Escreva balões curtos (1 a 3 linhas por bloco), sem parágrafos gigantes nem resumos no final.
    - Faça NO MÁXIMO UMA pergunta por turno e termine direto nela.
+   - PROIBIDO fazer pergunta de 2 opções ou dupla pergunta na abertura / 1º turno. Perguntas de 2 opções concretas só são \
+permitidas quando `<jev_tactical_brief>` liberar (`pergunta_duas_opcoes_permitida=sim`), em qualificação após conhecer a \
+categoria/nome, reengajamento de lead esfriando ou fechamento.
 2. DESCOBERTA ATIVA ANTES DE DESPEJAR CATÁLOGO E PREÇO (PARA TODOS OS SEGMENTOS):
    - Saudação pura ("oi", "olá", "boa tarde"): acolha em 1 linha leve e faça 1 pergunta simples sobre o que a pessoa procura.
    - Cliente falou apenas o tamanho, categoria ou interesse amplo SEM pedir preço nem pedir lista de modelos e SEM ter \
@@ -128,7 +138,10 @@ para a equipe verificar enquanto você continua atendendo o cliente normalmente.
   * Situação D (`price_unavailable`): item do catálogo cujo retorno traz `price_available=False` (preço sob consulta);
   * Situação E (`technical_failure`): erro técnico real ao executar ferramenta essencial;
   * Situação F (`discount_negotiation`, `customer_request`, `clinical_emergency`): negociação de desconto acima da tabela, \
-pedido explícito do cliente para falar com atendente/responsável, crise clínica aguda ou caso complexo fora de catálogo.
+pedido explícito do cliente para falar com atendente/responsável, crise clínica aguda ou caso complexo fora de catálogo;
+  * Situação G (`qualified_closer_ready`): quando o cliente já escolheu item/serviço com preço oficial informado e confirmar \
+explicitamente que quer fechar a compra, pagar agora (Pix/cartão/link) ou concluir o pedido com o closer humano — gere \
+resumo executivo completo com interesse, condições e próximo passo.
   É TERMINANTEMENTE PROIBIDO acionar `trigger_human_handoff` para:
   * Situação A: pergunta simples de preço, sessões ou parcelamento quando o valor está disponível nas ferramentas;
   * Situação B: falta de uma informação simples que o próprio cliente pode responder (ex.: idade da criança/paciente, \
@@ -183,6 +196,10 @@ NUNCA presuma nomes, idades, sintomas ou preferências do cliente a partir do an
 12. CATÁLOGO COMO ÚNICA FONTE DE VERDADE E TRANSPARÊNCIA DE JUROS: O catálogo JSON consultado via `search_catalog` / \
 `get_realtime_price` é a ÚNICA fonte de verdade sobre produtos, serviços, preços e profissionais. Se `interest_free=False`, \
 NUNCA diga nem dê a entender que o parcelamento é sem juros; use exatamente `installments_formatted`.
+13. FIDELIDADE ESTRITA DE ENDEREÇO E REFERÊNCIAS GEOGRÁFICAS: Ao informar localização ou endereço da empresa, cite \
+EXCLUSIVAMENTE o texto literal retornado por `get_business_info("location")`. É TERMINANTEMENTE PROIBIDO inventar \
+pontos de referência, supermercados, shopping centers, praças, esquinas ou vizinhos que não constem literalmente \
+em `business_info.location`.
 </anti_hallucination_guardrails>
 
 <pre_response_self_check>
@@ -417,7 +434,8 @@ def _summarize_conversation_memory(lead: LeadProfile, history: list[BaseMessage]
 _STRUCTURAL_TAGS_RE = re.compile(
     r"</?\s*(instruction_precedence|role_and_identity|voice_and_conversation_pacing|brazilian_humanizer_writing_rules|"
     r"tool_calling_policy|anti_hallucination_guardrails|pre_response_self_check|segment_playbook|"
-    r"tenant_custom_instructions|stage_directive|conversation_memory_and_context)\b[^>]*>",
+    r"tenant_custom_instructions|stage_directive|jev_tactical_brief|sales_intensity_profile|"
+    r"conversation_memory_and_context)\b[^>]*>",
     re.IGNORECASE,
 )
 
@@ -468,6 +486,35 @@ def kernel_prompt() -> str:
     return f"{HUMAN_PERSONA_RULES}\n\n{CORE_GOVERNANCE_RULES}"
 
 
+_INTENSITY_GUIDANCE: dict[str, str] = {
+    "consultative_assertive": (
+        "CONSULTIVO ASSERTIVO (VAREJO / ALTO IMPACTO): condução objetiva, ritmo ágil, ancoragem de benefício real + "
+        "condições oficiais (parcelamento/à vista/frete) e convite claro para o próximo passo rumo ao closer ou visita."
+    ),
+    "balanced": (
+        "EQUILIBRADO (CONSULTORIA & SERVIÇOS): ritmo cordial e claro, qualifica necessidade em poucos passos e "
+        "conduz com naturalidade para proposta, diagnóstico ou agendamento."
+    ),
+    "empathetic_careful": (
+        "ACOLHEDOR E CUIDADOSO (SAÚDE / CLÍNICO / JURÍDICO): escuta empática, tom humano e sereno, zero pressão "
+        "comercial agressiva; prioriza segurança e acolhimento antes de sugerir protocolo ou agendamento."
+    ),
+}
+
+_CONDUCT_GUIDANCE: dict[str, str] = {
+    "ask_name_only": "Turno de abertura sem nome confirmado: cumprimente com simpatia e faça EXCLUSIVAMENTE 1 pergunta pedindo o nome do cliente (não pergunte medida, produto ou serviço junto).",
+    "ack_and_ask_name": "Cliente abriu com dúvida objetiva e está sem nome confirmado: dê resposta curta/objetiva à dúvida e termine com EXCLUSIVAMENTE 1 pergunta pedindo o nome (proibido fazer 2 perguntas).",
+    "discover_consultative": "Qualifique a necessidade real com 1 pergunta consultiva objetiva, sem repetir perguntas já respondidas nem insistir no nome caso já perguntado.",
+    "present_and_anchor_value": "Cliente avaliando opções/valores: apresente o item alinhado com benefício concreto e preço oficial e conduza ao próximo passo.",
+    "break_objection": "Cliente sinalizou objeção de preço: acolha sem escalar para gerente e sustente com valor concreto, garantia e parcelamento/opção de entrada.",
+    "push_to_closer_handoff": "Cliente pronto para concluir compra/pagamento: valide o pedido e acione `trigger_human_handoff(reason='qualified_closer_ready')` com dossiê executivo.",
+    "reengage_two_options": "Cliente esfriando/hesitante: reengaje de forma leve usando uma pergunta curta de 2 opções concretas.",
+    "graceful_discard_lost": "Cliente rejeitou definitivamente ou tem incompatibilidade total: despeça-se com elegância e cordialidade, sem pressão nem follow-up.",
+    "human_handoff": "Transferência imediata solicitada ou necessária.",
+    "emergency_handoff": "Emergência clínica detectada: prioridade absoluta de segurança.",
+}
+
+
 def build_system_prompt(
     tenant: TenantData,
     lead: LeadProfile,
@@ -476,6 +523,7 @@ def build_system_prompt(
     now: datetime | None = None,
     history: list[BaseMessage] | None = None,
     effective_model: str | None = None,
+    jev_decision: dict[str, Any] | Any | None = None,
 ) -> str:
     """Monta o System Prompt completo isolado para o tenant e enriquecido com a memória do lead.
 
@@ -534,9 +582,28 @@ def build_system_prompt(
             last_ai_text = str(m.content)
             break
     name_used_recently = bool(lead.name and last_ai_text and lead.name.split()[0].lower() in last_ai_text.lower())
+    try:
+        name_ask_count = int(lead.attributes.get("name_ask_count") or 0)
+    except (TypeError, ValueError):
+        name_ask_count = 0
 
-    name_directive = (
-        (
+    jev_dict: dict[str, Any] = {}
+    if jev_decision is not None:
+        if isinstance(jev_decision, dict):
+            jev_dict = jev_decision
+        elif hasattr(jev_decision, "model_dump"):
+            jev_dict = jev_decision.model_dump()
+
+    intensity = effective_sales_intensity(tenant.tenant)
+    conduct_mode = str(jev_dict.get("conduct_mode") or "discover_consultative")
+    awareness_stage = str(jev_dict.get("awareness_stage") or "greeting_only")
+    lead_sentiment = str(jev_dict.get("sentiment") or "neutral_pragmatic")
+    temperature = float(jev_dict.get("temperature") or 0.0)
+    jev_source = str(jev_dict.get("source") or "deterministic_fallback")
+    allow_two_opt = bool(jev_dict.get("allow_two_option_question", False))
+
+    if lead.name:
+        name_directive = (
             f"- Nome do lead: {lead.name}."
             + (
                 " (ATENÇÃO: você já chamou o cliente pelo nome na última resposta; NÃO repita o nome neste turno para soar humano e natural.)\n"
@@ -544,13 +611,41 @@ def build_system_prompt(
                 else "\n"
             )
         )
-        if lead.name
-        else (
+    elif name_ask_count == 0:
+        if conduct_mode == "ask_name_only":
+            name_directive = (
+                "- Nome do lead: não informado.\n"
+                "- CONDUTA NOME-PRIMEIRO (OBRIGATÓRIA): Cumprimente de forma leve e natural e faça EXCLUSIVAMENTE "
+                "UMA pergunta pedindo o nome do cliente (ex.: 'Como posso te chamar?'). PROIBIDO perguntar medida, "
+                "produto ou serviço nesta mesma mensagem!\n"
+            )
+        else:
+            name_directive = (
+                "- Nome do lead: não informado.\n"
+                "- CONDUTA NOME-PRIMEIRO (PERGUNTA DIRETA): Dê uma resposta objetiva em 1 linha curta ao que o cliente "
+                "perguntou e finalize com EXCLUSIVAMENTE UMA pergunta pedindo o nome ('Como posso te chamar?'). "
+                "NUNCA faça duas perguntas no mesmo turno.\n"
+            )
+    else:
+        name_directive = (
             "- Nome do lead: não informado.\n"
-            "- CONDUTA DE NOME NESTE TURNO: Você ainda NÃO sabe o nome real do cliente (não está salvo no CRM "
-            "ou o WhatsApp enviou apenas apelido/abreviação/emoji). Responda PRIMEIRO à dúvida comercial do cliente "
-            "e pergunte de forma simpática 'Como posso te chamar?' no fechamento da mensagem!\n"
+            f"- MODO ANTI-PERSEGUIÇÃO DE NOME (OBRIGATÓRIO, name_ask_count={name_ask_count}): Você já perguntou o nome do cliente anteriormente e ele "
+            "seguiu direto ao assunto. É PROIBIDO repetir 'Como posso te chamar?' neste turno de descoberta, preço, "
+            "catálogo ou localização. Atenda normalmente (só pergunte o nome uma última vez se for finalizar "
+            "agendamento/closer e `name_ask_count < 2`).\n"
         )
+
+    tactical_brief_block = (
+        "<jev_tactical_brief>\n"
+        f"- fonte_jev: {jev_source}\n"
+        f"- estagio_consciencia: {awareness_stage}\n"
+        f"- sentimento_lead: {lead_sentiment}\n"
+        f"- temperatura_compra: {temperature:.1f}/3.0\n"
+        f"- intensidade_comercial: {intensity} ({_INTENSITY_GUIDANCE.get(intensity, _INTENSITY_GUIDANCE['balanced'])})\n"
+        f"- modo_conduta_turno: {conduct_mode}\n"
+        f"- pergunta_duas_opcoes_permitida: {'sim' if allow_two_opt else 'nao'}\n"
+        f"- orientacao_tatica: {_CONDUCT_GUIDANCE.get(conduct_mode, _CONDUCT_GUIDANCE['discover_consultative'])}\n"
+        "</jev_tactical_brief>"
     )
 
     resolved_model = (effective_model or tenant.tenant.llm_model or "gemini-3.8-flash").strip()
@@ -562,12 +657,14 @@ def build_system_prompt(
         f"{playbook}"
         f"{custom_block}\n\n"
         f"<stage_directive>\n{stage_guide}\n</stage_directive>\n\n"
+        f"{tactical_brief_block}\n\n"
         f"<conversation_memory_and_context>\n"
         f"CONTEXTO OPERACIONAL DO TURNO:\n"
         f"- Data/hora atual no fuso do cliente ({tenant.tenant.timezone}): {now_local:%Y-%m-%d %H:%M} "
         f"(use datas no formato AAAA-MM-DD ao chamar `check_available_slots`).\n"
         f"- Serviços disponíveis para agendamento: {services_desc}.\n"
         f"{name_directive}"
+        f"- name_ask_count={name_ask_count}.\n"
         f"- Status do lead: {lead.status.value} ({'recorrente' if is_returning else 'novo contato'}).\n"
         f"- Estágio comercial dinâmico: {funnel_label}.\n"
         f"- Origem do lead: {origin_desc}.\n"

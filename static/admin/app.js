@@ -90,6 +90,12 @@
     ["gpt-4o", "gpt-4o (OpenAI)"],
     ["gpt-4o-mini", "gpt-4o-mini (OpenAI)"],
   ];
+  const SALES_INTENSITY_OPTIONS = [
+    ["", "Automático do segmento (Recomendado)"],
+    ["consultative_assertive", "Consultivo Assertivo (Varejo / Colchões / Piscinas / Imóveis)"],
+    ["balanced", "Equilibrado (Serviços / B2B / Odonto / Estética)"],
+    ["empathetic_careful", "Acolhedor & Cuidadoso (Psicologia / Clínicas / Saúde / Jurídico)"],
+  ];
   const INTEGRATION_ICONS = { gemini: "sparkles", openai: "mic", waha: "message-circle", astracalls: "phone", chatwoot: "messages", ghl: "workflow" };
 
   const SELECTED_TENANT_KEY = "lobo_selected_tenant";
@@ -314,7 +320,9 @@
     followup_disabled: "régua desligada no cliente",
     waiting_ai_not_lead: "aguardando a IA responder o lead",
     ai_paused: "IA pausada (humano atendendo)",
-    max_attempts_reached: "régua concluída",
+    max_attempts_reached: "régua concluída (movido p/ Nutrição)",
+    moved_to_nurturing: "movido para Nutrição",
+    status_nurturing: "em Nutrição (fora do follow-up ativo)",
     plan_not_allowed: "plano sem follow-up",
     tenant_inactive: "cliente inativo",
     send_error: "falha de envio",
@@ -915,6 +923,11 @@
         </details>`).join("")
         : `<div class="empty">Nenhuma ferramenta chamada neste turno (descoberta/triagem).</div>`;
       const jev = t.jev_decision;
+      const jevSourceLabel = jev?.source === "typesafe_jev"
+        ? "TypeSafe JEV Live"
+        : jev?.source === "safety_floor"
+          ? "Safety Floor 0ms"
+          : "Fallback Determinístico";
       $("#xray").innerHTML = `
       <div class="kv">
         <div><small>Turn ID</small><strong class="mono">${esc(t.turn_id)}</strong></div>
@@ -926,7 +939,15 @@
         <div><small>Lote agrupado</small><strong>${esc(t.batch_size)} msg → 1 turno</strong></div>
       </div>
       ${t.handoff_reason ? `<div class="notice notice-warn">${ico("handshake")}Handoff: <strong>${esc(t.handoff_reason)}</strong> — IA pausada para este contato (nota de CRM não é enviada no Playground).</div>` : ""}
-      ${jev ? `<div class="notice notice-info">${ico("cpu")}JEV: ${esc(jev.summary || "")} <span class="muted">(confiança ${esc(Math.round((jev.confidence ?? 0) * 100))}%)</span></div>` : ""}
+      ${jev ? `<div class="notice notice-info">${ico("cpu")}<div>
+        <strong>JEV (${esc(jevSourceLabel)}):</strong> ${esc(jev.summary || "")} <span class="muted">(confiança ${esc(Math.round((jev.confidence ?? 0) * 100))}%)</span>
+        <div class="chips" style="margin-top:6px">
+          <span class="chip">Consciência: <strong>${esc(jev.awareness_stage || "—")}</strong></span>
+          <span class="chip">Sentimento: <strong>${esc(jev.sentiment || "—")}</strong></span>
+          <span class="chip">Temperatura: <strong>${esc(Number(jev.temperature ?? 0).toFixed(1))}/3.0</strong></span>
+          <span class="chip chip-info">Conduta: <strong class="mono">${esc(jev.conduct_mode || "—")}</strong></span>
+        </div>
+      </div></div>` : ""}
       <div><h3>${ico("wrench")}Ferramentas executadas (${t.tools.length})</h3><div class="list">${tools}</div></div>
       <div><h3>${ico("list")}Atributos extraídos do lead</h3>
         ${attrs.length ? `<div class="chips">${attrs.map(([k, v]) => `<span class="chip">${esc(k)}: <strong>${esc(v)}</strong></span>`).join("")}</div>` : `<div class="muted small">Nenhum atributo ainda.</div>`}
@@ -1065,7 +1086,9 @@
         waiting: ["chip-info", "Aguardando próximo toque"],
         replied: ["chip-ok", "Respondeu"],
         paused: ["chip-warn", "Pausado"],
-        completed: ["", "Concluído / Interrompido"],
+        nurturing: ["chip-info", "Em Nutrição"],
+        lost: ["chip-err", "Perdido / Descartado"],
+        completed: ["", "Concluído / Convertido"],
         failed: ["chip-err", "Com falha"],
       };
 
@@ -1074,7 +1097,7 @@
         if (!b) {
           return `<div class="empty">${ico("clock", "ico-lg")}Carregando painel operacional de Follow-up…</div>`;
         }
-        const sum = b.summary || { total_leads: 0, waiting_count: 0, replied_count: 0, paused_count: 0, completed_count: 0, failed_count: 0 };
+        const sum = b.summary || { total_leads: 0, waiting_count: 0, replied_count: 0, paused_count: 0, nurturing_count: 0, lost_count: 0, completed_count: 0, failed_count: 0 };
         const flt = S.fuFilter;
         const steps = b.steps || [];
         const allLeads = b.leads || [];
@@ -1114,7 +1137,9 @@
         <div class="fu-kpi-card kpi-wait"><span class="fu-kpi-label">Aguardando toque</span><strong class="fu-kpi-num">${esc(sum.waiting_count)}</strong><small class="muted">próximo disparo agendado</small></div>
         <div class="fu-kpi-card kpi-ok"><span class="fu-kpi-label">Responderam</span><strong class="fu-kpi-num">${esc(sum.replied_count)}</strong><small class="muted">retomaram conversa</small></div>
         <div class="fu-kpi-card kpi-warn"><span class="fu-kpi-label">Pausados / Handoff</span><strong class="fu-kpi-num">${esc(sum.paused_count)}</strong><small class="muted">manual ou atendimento humano</small></div>
-        <div class="fu-kpi-card"><span class="fu-kpi-label">Concluídos / Interromp.</span><strong class="fu-kpi-num">${esc(sum.completed_count)}</strong><small class="muted">fim da régua ou convertidos</small></div>
+        <div class="fu-kpi-card"><span class="fu-kpi-label">Em Nutrição</span><strong class="fu-kpi-num">${esc(sum.nurturing_count ?? 0)}</strong><small class="muted">fim da régua s/ resposta</small></div>
+        <div class="fu-kpi-card"><span class="fu-kpi-label">Perdidos</span><strong class="fu-kpi-num">${esc(sum.lost_count ?? 0)}</strong><small class="muted">rejeição / desqualificado</small></div>
+        <div class="fu-kpi-card"><span class="fu-kpi-label">Convertidos</span><strong class="fu-kpi-num">${esc(sum.completed_count)}</strong><small class="muted">agendado ou ganho</small></div>
         <div class="fu-kpi-card ${sum.failed_count > 0 ? "kpi-err" : ""}"><span class="fu-kpi-label">Com falha</span><strong class="fu-kpi-num">${esc(sum.failed_count)}</strong><small class="muted">erro de gateway</small></div>
       </div>`;
 
@@ -1136,7 +1161,9 @@
           <option value="waiting" ${flt.state === "waiting" ? "selected" : ""}>Aguardando próximo toque</option>
           <option value="replied" ${flt.state === "replied" ? "selected" : ""}>Responderam</option>
           <option value="paused" ${flt.state === "paused" ? "selected" : ""}>Pausados / Handoff</option>
-          <option value="completed" ${flt.state === "completed" ? "selected" : ""}>Concluídos / Interrompidos</option>
+          <option value="nurturing" ${flt.state === "nurturing" ? "selected" : ""}>Em Nutrição</option>
+          <option value="lost" ${flt.state === "lost" ? "selected" : ""}>Perdidos / Descartados</option>
+          <option value="completed" ${flt.state === "completed" ? "selected" : ""}>Convertidos / Encerrados</option>
           <option value="failed" ${flt.state === "failed" ? "selected" : ""}>Com falha</option>
         </select>
         <select id="fu-op-sort" aria-label="Ordenar por">
@@ -1306,6 +1333,7 @@
           replied: ["chip-ok", "Lead respondeu"],
           paused: ["chip-warn", "Follow-up pausado"],
           resumed: ["chip-ok", "Follow-up retomado"],
+          moved_to_nurturing: ["chip-info", "Movido para Nutrição"],
           failed: ["chip-err", "Falha no disparo"],
         };
         const timelineHtml = events.length ? events.map((ev) => {
@@ -1720,6 +1748,7 @@
           ${field("Sessão WhatsApp", inp("tenant.whatsapp_session_id", "str?", 'placeholder="ex.: Danyllo"'))}
           ${field("CRM Nativo", sel("tenant.crm_provider", ["chatwoot", "ghl", "none"], 'data-act="crm-provider"'))}
           ${field("Modelo de IA", selPairs("tenant.llm_model", LLM_MODEL_OPTIONS, "gemini-3.8-flash"))}
+          ${field("Intensidade Comercial (SDR)", selPairs("tenant.sales_intensity", SALES_INTENSITY_OPTIONS, "", 'data-type="str?"'), "span-2")}
           ${field("Chave HMAC / Secret do Webhook", inp("tenant.webhook_secret", "str?", 'placeholder="opcional (sobrescreve .env)"'), "span-2")}
           <label class="field">
             <span class="row-between"><span>Silêncio para fechar o lote</span><strong id="tn-silence-val" class="mono num-badge">${esc(t.debounce_silence_seconds ?? S.overview?.debounce?.silence_seconds ?? 8)}s</strong></span>

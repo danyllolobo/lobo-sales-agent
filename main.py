@@ -210,6 +210,7 @@ def create_app(
             llm=llm,
             settings=settings,
             sandbox=sandbox,
+            http_client=app.state.http_client,
         )
         app.state.control = ConversationControl(
             store=store,

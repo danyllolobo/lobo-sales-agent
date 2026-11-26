@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
 from src.core.exceptions import LoboError, StateStoreError
-from src.core.schemas import LeadProfile, Segment, TenantId, mask_phone, normalize_phone, utcnow
+from src.core.schemas import LeadProfile, Segment, StandardTag, TenantId, mask_phone, normalize_phone, utcnow
 from src.crm.base import CRMConnector
 from src.tools.results import ToolResult, ToolStatus
 from src.tools.tenant_data import TenantData, TenantDataStore
@@ -45,6 +45,7 @@ class HandoffReason(StrEnum):
     CLINICAL_EMERGENCY = "clinical_emergency"
     PRICE_UNAVAILABLE = "price_unavailable"
     TECHNICAL_FAILURE = "technical_failure"
+    QUALIFIED_CLOSER_READY = "qualified_closer_ready"
     OTHER = "other"
 
 
@@ -55,6 +56,7 @@ REASON_LABELS: dict[HandoffReason, str] = {
     HandoffReason.CLINICAL_EMERGENCY: "POSSÍVEL EMERGÊNCIA CLÍNICA",
     HandoffReason.PRICE_UNAVAILABLE: "Preço/condição indisponível no sistema",
     HandoffReason.TECHNICAL_FAILURE: "Falha técnica no atendimento automático",
+    HandoffReason.QUALIFIED_CLOSER_READY: "Lead qualificado pronto para fechamento (Closer)",
     HandoffReason.OTHER: "Outro motivo",
 }
 
@@ -77,6 +79,10 @@ CUSTOMER_MESSAGES: dict[HandoffReason, str] = {
         "Tivemos uma rápida instabilidade por aqui, mas já acionei nossa supervisão pra continuar seu atendimento "
         "agora mesmo. Só um instante!"
     ),
+    HandoffReason.QUALIFIED_CLOSER_READY: (
+        "Perfeito! Já deixei tudo separado com o resumo certinho pro nosso especialista finalizar o pagamento "
+        "e combinar os detalhes finais com você agora mesmo por aqui."
+    ),
     HandoffReason.OTHER: (
         "Vou alinhar isso rapidinho com o meu gerente comercial e já te retorno por aqui!"
     ),
@@ -94,6 +100,10 @@ PSYCHOLOGY_ESCALATION_MESSAGES: dict[HandoffReason, str] = {
     HandoffReason.DISCOUNT_NEGOTIATION: (
         "Essa condição foge do que consigo liberar por aqui. Vou conversar com a nossa coordenação clínica agora "
         "pra ver se conseguimos aprovar pra você, tá bem? Só um instante!"
+    ),
+    HandoffReason.QUALIFIED_CLOSER_READY: (
+        "Perfeito! Já deixei suas informações organizadas para a nossa coordenação de atendimento "
+        "finalizar os detalhes com você agora mesmo por aqui."
     ),
 }
 
@@ -320,6 +330,8 @@ class HandoffService:
 
         # 1) pausa local + compartilhada (antes de qualquer chamada externa)
         lead.mark_human_handoff()
+        if reason is HandoffReason.QUALIFIED_CLOSER_READY:
+            lead.add_tag(StandardTag.HOT_CLOSER)
         paused_until: datetime | None = None
         if self._pause is not None:
             try:
@@ -415,6 +427,45 @@ class HandoffService:
         """Resumo executivo para o atendente (nota PRIVADA no CRM — telefone completo é permitido aqui)."""
         tz = tenant.tenant.tz
         now = self._clock().astimezone(tz)
+        if reason is HandoffReason.QUALIFIED_CLOSER_READY:
+            attrs = lead.attributes or {}
+            interest_parts = [
+                f"{k}={v}"
+                for k, v in (
+                    ("tamanho", attrs.get("tamanho")),
+                    ("tecnologia", attrs.get("tecnologia")),
+                    ("firmeza", attrs.get("firmeza")),
+                    ("formato", attrs.get("formato_cama")),
+                    ("modalidade", attrs.get("modalidade_interesse")),
+                    ("publico", attrs.get("publico")),
+                    ("idade", attrs.get("idade_paciente")),
+                    ("medidas", attrs.get("medidas_interesse")),
+                )
+                if v
+            ]
+            loc_parts = [v for v in (attrs.get("bairro"), attrs.get("cidade")) if v]
+            temp = attrs.get("_jev_temperature") or "2.8"
+            sent = attrs.get("_jev_sentiment") or "enthusiastic_engaged"
+            dossier = [
+                f"🔥 DOSSIÊ SDR MASTER — LEAD PRONTO PARA CLOSER ({tenant.tenant.display_name})",
+                f"• Cliente: {lead.name or 'nome não informado'} | WhatsApp: {format_phone_br(lead.phone)}",
+                f"• Interesse / Produto qualificado: {', '.join(interest_parts) if interest_parts else 'ver resumo abaixo'}",
+                f"• Localização / Entrega: {', '.join(loc_parts) if loc_parts else 'não informada'}",
+                f"• Termômetro JEV: temperatura={temp}/3.0 | sentimento={sent}",
+                f"• Resumo da negociação: {summary}",
+                f"• Próximo passo recomendado ao Closer: {suggested or 'Confirmar forma de pagamento (Pix/cartão) e concluir o pedido imediatamente.'}",
+            ]
+            if lead.source:
+                dossier.append(f"• Origem: {lead.source}")
+            if lead.tags:
+                dossier.append(f"• Tags: {', '.join(lead.tags)}")
+            dossier.append(f"• Registrado em: {now:%d/%m/%Y %H:%M} ({tenant.tenant.timezone})")
+            if paused_until:
+                dossier.append(f"⏸️ IA pausada para este contato até {paused_until.astimezone(tz):%d/%m %H:%M}.")
+            else:
+                dossier.append("⏸️ IA pausada para este contato.")
+            return "\n".join(dossier)
+
         header = (
             "🚨 URGENTE — POSSÍVEL EMERGÊNCIA CLÍNICA. Contato imediato recomendado."
             if reason is HandoffReason.CLINICAL_EMERGENCY

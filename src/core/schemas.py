@@ -153,6 +153,7 @@ class LeadStatus(StrEnum):
     QUALIFIED = "qualified"
     VISIT_SCHEDULED = "visit_scheduled"
     HUMAN_HANDOFF = "human_handoff"
+    NURTURING = "nurturing"
     CLOSED_NOT_FIT = "closed_not_fit"
     CLOSED_LOST = "closed_lost"
     CLOSED_WON = "closed_won"
@@ -190,6 +191,7 @@ class Segment(StrEnum):
 
 PlanTier = Literal["starter", "pro", "enterprise"]
 FollowUpStrategy = Literal["warm_check", "value_reinforce", "objection_break", "breakup"]
+SalesIntensity = Literal["consultative_assertive", "balanced", "empathetic_careful"]
 
 PLAN_SPECS: dict[str, dict[str, Any]] = {
     "starter": {
@@ -315,6 +317,9 @@ class StandardTag(StrEnum):
     QUALIFIED = "qualificado"
     VISIT_SCHEDULED = "visita_agendada"
     HUMAN_HANDOFF = "atendimento_humano"
+    NURTURING = "nutricao"
+    LOST = "perdido"
+    HOT_CLOSER = "pronto_closer"
 
 
 # --------------------------------------------------------------------------- #
@@ -1155,6 +1160,8 @@ _SUSPICIOUS_NAME_TOKENS: frozenset[str] = frozenset(
         "queen",
         "casal",
         "solteiro",
+        "solteirao",
+        "viuva",
         "molas",
         "espuma",
         "ortopedico",
@@ -1322,6 +1329,9 @@ class TenantConfig(BaseModel):
     # Modelo de IA do cliente ("default" usa o padrão global; ou modelo específico)
     llm_model: str = Field(default="gemini-3.8-flash", min_length=1)
 
+    # Intensidade comercial do SDR/Closer por nicho (ou override manual no painel)
+    sales_intensity: SalesIntensity | None = None
+
     # Personalização livre de nicho/categoria e instruções específicas da empresa
     niche_name: str | None = None
     # Camada 3 do System Prompt (DNA exclusivo do cliente)
@@ -1370,3 +1380,44 @@ class TenantConfig(BaseModel):
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
+
+
+_ASSERTIVE_SEGMENTS: frozenset[Segment] = frozenset(
+    {
+        Segment.MATTRESS,
+        Segment.RETAIL,
+        Segment.POOLS,
+        Segment.AUTOMOTIVE,
+        Segment.REAL_ESTATE,
+    }
+)
+_EMPATHETIC_SEGMENTS: frozenset[Segment] = frozenset(
+    {
+        Segment.PSYCHOLOGY,
+        Segment.CLINIC,
+        Segment.LAW,
+    }
+)
+
+
+def effective_sales_intensity(target: Segment | TenantConfig | Any) -> SalesIntensity:
+    """Resolve a intensidade comercial efetiva considerando override manual ou padrão do segmento."""
+    if hasattr(target, "tenant") and isinstance(getattr(target, "tenant"), TenantConfig):
+        target = target.tenant
+    if isinstance(target, TenantConfig):
+        if target.sales_intensity in ("consultative_assertive", "balanced", "empathetic_careful"):
+            return target.sales_intensity
+        seg = target.segment
+    elif isinstance(target, Segment):
+        seg = target
+    else:
+        try:
+            seg = Segment(str(target))
+        except ValueError:
+            seg = Segment.GENERIC
+
+    if seg in _ASSERTIVE_SEGMENTS:
+        return "consultative_assertive"
+    if seg in _EMPATHETIC_SEGMENTS:
+        return "empathetic_careful"
+    return "balanced"

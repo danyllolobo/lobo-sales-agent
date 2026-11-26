@@ -12,8 +12,9 @@ description: >-
 
 Skill operacional construída sobre:
 1. **Catálogo exaustivo** de `Wikipédia:Sinais de texto gerado por inteligência artificial` ([wikipedia-ai-signs-catalog.md](./references/wikipedia-ai-signs-catalog.md)).
-2. **Auditoria real de vendas no WhatsApp** (falhas reais de atendimento comercial e reescritas em [whatsapp-sales-rewrites-and-phase2.md](./references/whatsapp-sales-rewrites-and-phase2.md)).
-3. **Promessa comercial do Lobo AI Sales Agent** (`static/pitch/index.html`): resposta rápida, 100% humana, descoberta ativa, apresentação certeira, quebra de objeções, inteligência de frete e fechamento consultivo.
+2. **Auditoria real de vendas no WhatsApp** (falhas reais da Conversa #103 e reescritas em [whatsapp-sales-rewrites-and-phase2.md](./references/whatsapp-sales-rewrites-and-phase2.md)).
+3. **Doutrina SDR Master, Fluxo Nome Primeiro, JEV Real (System One), Nutrição vs. Perdido, Fase 2 & AstraChat Kanban** (auditoria real da Conversa #7 em [sdr-master-jev-and-astrachat.md](./references/sdr-master-jev-and-astrachat.md)).
+4. **Promessa comercial do Lobo AI Sales Agent** (`static/pitch/index.html`): resposta rápida, 100% humana, descoberta ativa, apresentação certeira, quebra de objeções, inteligência de frete e fechamento consultivo.
 
 ---
 

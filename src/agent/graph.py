@@ -404,6 +404,7 @@ class SalesAgentRunner:
         settings: Settings | None = None,
         check_crm_human_active: bool = False,
         sandbox: Any | None = None,
+        http_client: Any | None = None,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._settings = settings or get_settings()
@@ -420,6 +421,18 @@ class SalesAgentRunner:
         self._sandbox = sandbox
         self._clock = clock
 
+        effective_jev = jev_guard
+        if effective_jev is None:
+            effective_jev = JEVGuard(
+                enabled=self._settings.jev_live_enabled or True,
+                api_key=(
+                    self._settings.typesafe_api_key.get_secret_value()
+                    if (self._settings.jev_live_enabled and self._settings.typesafe_api_key is not None)
+                    else None
+                ),
+                http_client=http_client,
+            )
+
         effective_llm = llm or create_gemini_chat_model(self._settings)
         self.nodes = AgentNodes(
             store=store,
@@ -430,7 +443,7 @@ class SalesAgentRunner:
             crm_resolver=self._crm_resolver,
             llm=effective_llm,
             settings=self._settings,
-            jev_guard=jev_guard,
+            jev_guard=effective_jev,
             check_crm_human_active=check_crm_human_active,
             clock=clock,
         )

@@ -36,6 +36,7 @@ from src.core.schemas import (
     OutgoingMessage,
     Provider,
     Segment,
+    StandardTag,
     TenantConfig,
     default_followup_steps,
     mask_phone,
@@ -315,6 +316,7 @@ class FollowUpService:
                 LeadStatus.CLOSED_WON,
                 LeadStatus.HUMAN_HANDOFF,
                 LeadStatus.VISIT_SCHEDULED,
+                LeadStatus.NURTURING,
                 LeadStatus.WON,
                 LeadStatus.LOST,
             ) or lead.status not in (LeadStatus.IN_PROGRESS, LeadStatus.QUALIFIED):
@@ -363,7 +365,22 @@ class FollowUpService:
             steps = resolve_effective_steps(t_cfg)
             followup_count = int(lead.attributes.get("followup_count") or 0)
             if followup_count >= len(steps):
-                skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": "max_attempts_reached"})
+                if not dry_run:
+                    _, nut_history = await self._conv_store.load(lead.tenant_id, lead.phone)
+                    lead.status = LeadStatus.NURTURING
+                    lead.add_tag(StandardTag.NURTURING)
+                    lead.attributes["nurturing_entered_at"] = now.isoformat()
+                    _append_followup_history(
+                        lead,
+                        {
+                            "event": "moved_to_nurturing",
+                            "step": len(steps),
+                            "reason": f"Ciclo de {len(steps)} follow-ups concluído sem resposta; movido para Nutrição",
+                            "at": now.isoformat(),
+                        },
+                    )
+                    await self._conv_store.save(lead, nut_history)
+                skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": "moved_to_nurturing"})
                 continue
 
             current_step = steps[followup_count]
@@ -457,6 +474,19 @@ class FollowUpService:
                         "at": now.isoformat(),
                     },
                 )
+                if followup_count + 1 >= len(steps):
+                    lead.status = LeadStatus.NURTURING
+                    lead.add_tag(StandardTag.NURTURING)
+                    lead.attributes["nurturing_entered_at"] = now.isoformat()
+                    _append_followup_history(
+                        lead,
+                        {
+                            "event": "moved_to_nurturing",
+                            "step": followup_count + 1,
+                            "reason": f"Ciclo de {len(steps)} follow-ups concluído sem resposta; movido para Nutrição",
+                            "at": now.isoformat(),
+                        },
+                    )
                 lead.last_interaction_at = now
                 history.append(AIMessage(content=text))
                 await self._conv_store.save(lead, history)
@@ -585,6 +615,8 @@ class FollowUpService:
         waiting_count = 0
         replied_count = 0
         paused_count = 0
+        nurturing_count = 0
+        lost_count = 0
         completed_count = 0
         failed_count = 0
         total_sent_events = 0
@@ -638,27 +670,41 @@ class FollowUpService:
                 board_step = min(len(steps), max(1, followup_count if followup_count > 0 else 1)) if steps else 1
                 paused_count += 1
             elif (
+                lead.status in (LeadStatus.CLOSED_NOT_FIT, LeadStatus.CLOSED_LOST, LeadStatus.LOST)
+                or StandardTag.LOST.value in lead.tags
+            ):
+                fu_state = "lost"
+                status_label = "Perdido (Desqualificado)"
+                status_reason = f"Descarte confirmado ({lead.status.value}) — follow-up cancelado"
+                board_step = min(len(steps), max(1, followup_count if followup_count > 0 else 1)) if steps else 1
+                lost_count += 1
+            elif (
+                lead.status is LeadStatus.NURTURING
+                or StandardTag.NURTURING.value in lead.tags
+                or (
+                    followup_count >= len(steps)
+                    and len(steps) > 0
+                    and lead.status not in (LeadStatus.VISIT_SCHEDULED, LeadStatus.CLOSED_WON, LeadStatus.WON)
+                )
+            ):
+                fu_state = "nurturing"
+                status_label = "Em Nutrição"
+                status_reason = f"Concluiu os {len(steps)} toques sem resposta — movido para Nutrição"
+                board_step = len(steps) if steps else 1
+                nurturing_count += 1
+            elif (
                 lead.status
                 in (
                     LeadStatus.VISIT_SCHEDULED,
-                    LeadStatus.CLOSED_NOT_FIT,
-                    LeadStatus.CLOSED_LOST,
                     LeadStatus.CLOSED_WON,
                     LeadStatus.WON,
-                    LeadStatus.LOST,
                 )
                 or lead.attributes.get("followup_cancelled") == "true"
             ):
                 fu_state = "completed"
-                status_label = "Concluído (Convertido/Encerrado)"
+                status_label = "Concluído (Convertido/Agendado)"
                 status_reason = f"Fluxo encerrado com status {lead.status.value}"
                 board_step = min(len(steps), max(1, followup_count if followup_count > 0 else 1)) if steps else 1
-                completed_count += 1
-            elif followup_count >= len(steps) and len(steps) > 0:
-                fu_state = "completed"
-                status_label = "Concluído (Todas as etapas enviadas)"
-                status_reason = f"Concluiu os {len(steps)} toques da régua sem resposta"
-                board_step = len(steps)
                 completed_count += 1
             elif last_role == "lead":
                 fu_state = "replied"
@@ -739,7 +785,7 @@ class FollowUpService:
                     col["replied_count"] += 1
                 elif fu_state == "paused":
                     col["paused_count"] += 1
-                elif fu_state == "completed":
+                elif fu_state in ("completed", "nurturing", "lost"):
                     col["interrupted_count"] += 1
                 elif fu_state == "failed":
                     col["failed_count"] += 1
@@ -759,6 +805,8 @@ class FollowUpService:
                 "awaiting_next": waiting_count,
                 "replied_count": replied_count,
                 "paused_count": paused_count,
+                "nurturing_count": nurturing_count,
+                "lost_count": lost_count,
                 "completed_count": completed_count,
                 "failed_count": failed_count,
                 "total_sent_events": total_sent_events,

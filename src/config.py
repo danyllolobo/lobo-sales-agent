@@ -256,6 +256,11 @@ class Settings(BaseSettings):
         return self.openai_api_key is not None
 
     @property
+    def jev_live_enabled(self) -> bool:
+        """True quando o JEV TypeSafe está ativo com chave configurada fora de ambiente de teste."""
+        return bool(self.jev_enabled and self.typesafe_api_key is not None and self.environment != "test")
+
+    @property
     def admin_auth_required(self) -> bool:
         return self.admin_token is not None or self.admin_password is not None
 
@@ -266,6 +271,7 @@ class Settings(BaseSettings):
             "environment": self.environment,
             "gemini_model": self.gemini_model,
             "jev_enabled": self.jev_enabled,
+            "jev_live_enabled": self.jev_live_enabled,
             "redis_backend": self.redis_backend,
             "integrations": {
                 "gemini": self.google_api_key is not None,
