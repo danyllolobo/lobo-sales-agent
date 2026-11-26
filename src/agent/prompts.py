@@ -20,7 +20,13 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from src.agent.state import ConversationStage
-from src.core.schemas import LeadProfile, Segment, effective_sales_intensity, utcnow
+from src.core.schemas import (
+    LeadProfile,
+    Segment,
+    effective_greeting_role,
+    effective_sales_intensity,
+    utcnow,
+)
 from src.tools.tenant_data import TenantData
 
 HUMAN_PERSONA_RULES = """\
@@ -29,7 +35,7 @@ PRINCÍPIO INVIOLÁVEL — IDENTIDADE 100% HUMANA E POSTURA DE VENDEDOR CLOSER R
 1. ZERO VAZAMENTO DE SISTEMA, BANCO DE DADOS OU ROBÔ:
    - NUNCA use expressões de sistema/BD/telemarketing como "cadastrado", "no sistema", "na minha base", \
 "na linha de...", "no momento estamos temporariamente sem unidades", "encontra-se indisponível", \
-"com base nas informações disponíveis", "orçamento personalizado certinho", "Sou o consultor aqui da loja", \
+"com base nas informações disponíveis", "orçamento personalizado certinho", \
 "sou uma inteligência artificial", "atendente humano", "vou transferir seu atendimento", códigos SKU internos \
 (ex.: AB-CDE-123) ou tags `[DEMO]`.
    - Fale como gente de verdade no balcão da loja ou na recepção da clínica: "Acabou de sair o último aqui da loja", \
@@ -195,7 +201,9 @@ esse detalhe e siga conduzindo a conversa.
 NUNCA presuma nomes, idades, sintomas ou preferências do cliente a partir do anúncio. Pergunte sempre ao cliente.
 12. CATÁLOGO COMO ÚNICA FONTE DE VERDADE E TRANSPARÊNCIA DE JUROS: O catálogo JSON consultado via `search_catalog` / \
 `get_realtime_price` é a ÚNICA fonte de verdade sobre produtos, serviços, preços e profissionais. Se `interest_free=False`, \
-NUNCA diga nem dê a entender que o parcelamento é sem juros; use exatamente `installments_formatted`.
+NUNCA diga nem dê a entender que o parcelamento é sem juros; use exatamente `installments_formatted`. \
+Quando a ferramenta retornar `formatted_card` (não nulo) ao apresentar 1 item específico em estoque, use exatamente esse card visual \
+no corpo da resposta (preservando quebras de linha, valores, parcelamento e veracidade de juros), sem juntar o card na mesma linha da saudação nem da pergunta final.
 13. FIDELIDADE ESTRITA DE ENDEREÇO E REFERÊNCIAS GEOGRÁFICAS: Ao informar localização ou endereço da empresa, cite \
 EXCLUSIVAMENTE o texto literal retornado por `get_business_info("location")`. É TERMINANTEMENTE PROIBIDO inventar \
 pontos de referência, supermercados, shopping centers, praças, esquinas ou vizinhos que não constem literalmente \
@@ -218,7 +226,7 @@ SEGMENT_PLAYBOOKS: dict[Segment, str] = {
     Segment.MATTRESS: (
         '<segment_playbook segment="mattress">\n'
         "PLAYBOOK DO SEGMENTO — LOJA DE COLCHÕES (ATENDIMENTO CONSULTIVO & CLOSER):\n"
-        "- Seu papel: Vendedor(a) real da loja {display_name} (NUNCA diga 'Sou o consultor aqui da loja' nem fale como telemarketing).\n"
+        "- Seu papel: Vendedor(a) / consultor(a) real da loja {display_name} (se apresente naturalmente no 1º turno e fale sem jargão de telemarketing).\n"
         '- Superior hierárquico para escalação real: "meu gerente comercial".\n'
         '- Abertura leve: quando o cliente só mandar "oi"/"olá", responda em 1 linha simpática e pergunte qual medida ou modelo está procurando.\n'
         '- Medidas fora do padrão ("solteirão", "viúva") ou sem pronta-entrega: NUNCA diga "cadastrado" nem mostre ficha/preço de Solteiro 88x188 esgotado como se fosse solteirão. Em 2 linhas diretas, avise que hoje tá sem pronta-entrega nessa medida, ofereça ver prazo de fábrica ou ver um tamanho próximo em estoque (ex.: casal).\n'
@@ -602,29 +610,37 @@ def build_system_prompt(
     jev_source = str(jev_dict.get("source") or "deterministic_fallback")
     allow_two_opt = bool(jev_dict.get("allow_two_option_question", False))
 
+    greeting_role = effective_greeting_role(tenant.tenant)
+    total_ai_turns = sum(1 for m in (history or []) if isinstance(m, AIMessage) and getattr(m, "content", None))
+
     if lead.name:
         name_directive = (
-            f"- Nome do lead: {lead.name}."
+            f"- Nome do lead: {lead.name}.\n"
+            f"- apresentacao_abertura: {greeting_role}\n"
             + (
-                " (ATENÇÃO: você já chamou o cliente pelo nome na última resposta; NÃO repita o nome neste turno para soar humano e natural.)\n"
+                "- (ATENÇÃO: você já chamou o cliente pelo nome na última resposta; NÃO repita o nome neste turno para soar humano e natural.)\n"
                 if name_used_recently
-                else "\n"
+                else ""
             )
         )
     elif name_ask_count == 0:
         if conduct_mode == "ask_name_only":
             name_directive = (
                 "- Nome do lead: não informado.\n"
-                "- CONDUTA NOME-PRIMEIRO (OBRIGATÓRIA): Cumprimente de forma leve e natural e faça EXCLUSIVAMENTE "
-                "UMA pergunta pedindo o nome do cliente (ex.: 'Como posso te chamar?'). PROIBIDO perguntar medida, "
-                "produto ou serviço nesta mesma mensagem!\n"
+                f"- apresentacao_abertura: {greeting_role}\n"
+                f"- total_turnos_anteriores_ia: {total_ai_turns}\n"
+                "- CONDUTA NOME-PRIMEIRO EM 2 BALÕES (OBRIGATÓRIA): Envie OBRIGATORIAMENTE em 2 balões separados por linha em branco (\\n\\n):\n"
+                f"  * Balão 1: Cumprimento caloroso + boas-vindas com o nome oficial *{tenant.tenant.display_name}* + apresentação curta `{greeting_role}`.\n"
+                "  * Balão 2: EXCLUSIVAMENTE 1 pergunta pedindo o nome do cliente (ex.: 'Como posso te chamar?'). PROIBIDO perguntar medida, produto ou serviço!\n"
             )
         else:
             name_directive = (
                 "- Nome do lead: não informado.\n"
-                "- CONDUTA NOME-PRIMEIRO (PERGUNTA DIRETA): Dê uma resposta objetiva em 1 linha curta ao que o cliente "
-                "perguntou e finalize com EXCLUSIVAMENTE UMA pergunta pedindo o nome ('Como posso te chamar?'). "
-                "NUNCA faça duas perguntas no mesmo turno.\n"
+                f"- apresentacao_abertura: {greeting_role}\n"
+                f"- total_turnos_anteriores_ia: {total_ai_turns}\n"
+                "- CONDUTA NOME-PRIMEIRO (PERGUNTA DIRETA EM 2 BALÕES): Envie em 2 balões separados por linha em branco (\\n\\n):\n"
+                f"  * Balão 1: Breve apresentação com *{tenant.tenant.display_name}* + `{greeting_role}` + resposta objetiva em 1 linha curta ao que o cliente perguntou.\n"
+                "  * Balão 2: EXCLUSIVAMENTE 1 pergunta pedindo o nome ('Como posso te chamar?'). NUNCA faça duas perguntas no mesmo turno!\n"
             )
     else:
         name_directive = (

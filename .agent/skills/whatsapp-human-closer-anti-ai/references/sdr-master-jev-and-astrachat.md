@@ -24,19 +24,32 @@
 
 ## 2. Novo Fluxo de Abertura: "Nome Primeiro" (Sem Pergunta Dupla & Sem Perseguição)
 
-### Regra Canônica de Turno 1 quando `lead.name` ainda é desconhecido
-- **Caso A — Abertura neutra/ampla ou saudação** (*"olá"*, *"oi"*, *"tudo bem?"*, *"gostaria de saber mais..."*, clique de anúncio sem pergunta urgente de preço):
-  - Apresente-se de forma leve e amigável (sem *"Sou o consultor aqui da loja"*) e faça **EXCLUSIVAMENTE 1 pergunta: o nome do cliente**.
-  - Exemplo Varejo: *"Oi! Tudo bem por aqui 😊 Como posso te chamar?"*
-  - Exemplo Clínica: *"Oi! Tudo bem por aí? 😊 Com quem eu falo?"*
+### Regra Canônica de Turno 1 quando `lead.name` ainda é desconhecido (COM APRESENTAÇÃO EM 2 BALÕES)
+- **Obrigatório no 1º turno (`total_turnos_anteriores_ia == 0`):** NUNCA pular a apresentação da empresa! O cliente precisa saber imediatamente com quem está falando.
+- **Caso A — Abertura neutra/ampla ou saudação** (*"olá"*, *"oi"*, *"boa tarde"*, *"gostaria de saber mais..."*):
+  - **Balão 1 (Apresentação cordial com nome da empresa + papel do segmento):**
+    - Ex. Varejo/Loja: *"Olá! Tudo bem? Seja muito bem-vindo à {display_name}! 😊\nSou da equipe de atendimento aqui da loja."* (ou papel/nome configurado no tenant, ex.: *"Sou o consultor de atendimento aqui da loja."*).
+    - Ex. Clínica/Psicologia: *"Olá! Tudo bem? Seja muito bem-vindo à {display_name}! 😊\nFaço parte da equipe de acolhimento da clínica."*
+  - **Balão 2 (separado por linha em branco `\n\n` — EXCLUSIVAMENTE 1 pergunta: o nome):**
+    - *"Como você se chama?"* ou *"Como posso te chamar?"*
 - **Caso B — Lead apressado que já abriu com pergunta direta objetiva** (*"Quanto tá o colchão casal?"*, *"Onde fica a loja?"*, *"Vocês aceitam Unimed?"*):
-  - NÃO ignore a pergunta (ignorar irrita cliente apressado), MAS **NÃO faça 2 perguntas**.
-  - Reconheça em meia frase + pergunte só o nome OU responda curto e pergunte só o nome:
-    - Ex.: *"Oi! Já te passo os valores certinhos aqui 😊 Antes, como posso te chamar?"* (ou responda o endereço em 1 linha + *"Como posso te chamar?"* — **sempre no máximo 1 pergunta!**).
+  - **Balão 1:** Apresentação breve com o nome da empresa + resposta/reconhecimento objetivo em 1 linha.
+  - **Balão 2:** Apenas 1 pergunta pedindo o nome (*"Antes de seguirmos, como você se chama?"* — **nunca** duas perguntas).
 - **Regra Anti-Perseguição (`name_ask_count`):**
   - Guarde `name_ask_count` em `lead.attributes`.
   - Pergunte o nome no Turno 1 (`name_ask_count == 0`).
   - Se o cliente ignorar e já responder com a necessidade comercial (ex.: *"Solteiro"*), **NÃO insista no Turno 2 nem no Turno 3!** Atenda a demanda normalmente e só tente retomar o nome naturalmente 1 única vez perto do agendamento/handoff (`name_ask_count < 2`).
+
+---
+
+## 2.1 Follow-up Cirúrgico Contextual por IA (Zero Template Solto!)
+- **PROIBIDO** enviar follow-ups engessados que ignoram o histórico real da conversa (ex.: perguntar *"Qual medida você tá procurando?"* quando o lead já falou *"Quen"* e já recebeu uma opção King/Queen!).
+- **Regra de ouro:** Sempre que não houver `custom_message` manual na etapa e o LLM estiver disponível, o `FollowUpService` deve **ler o histórico recente real da conversa** (últimas 10–14 mensagens), os atributos do lead, a `strategy` da etapa (`warm_check`, `value_reinforce`, `objection_break`, `breakup`) e a `sales_intensity` do segmento para redigir **1 mensagem curta (1 a 3 linhas), humana e cirúrgica**, retomando EXATAMENTE o gancho que ficou aberto na última mensagem!
+- **Guardrails obrigatórios no Follow-up Inteligente:**
+  1. **Zero alucinação de preço:** rodar `verify_no_unbacked_prices` usando `load_session_authorized_prices(lead)` (se o rascunho inventar qualquer `R$` não validado na sessão, regenerar sem citar preço ou cair no fallback seguro).
+  2. **Zero pergunta repetida:** jamais perguntar de novo algo que já apareceu no histórico (medida, idade, bairro, serviço).
+  3. **Zero abertura carimbada repetida:** variar a abordagem entre os toques (não abrir todo follow-up com *"Oi, [Nome]! Tudo bem? 😊"*).
+  4. **Fallback determinístico:** se `ENVIRONMENT=test`, modelo determinístico ou erro de rede, usar fallback seguro enriquecido.
 
 ### Quando Perguntas com 2 Alternativas são Permitidas
 - **PROIBIDO** no Turno 1 / abertura.
@@ -106,13 +119,24 @@ Regra: **Julgamentos no Jev, Decisões em Código Python** (ver skill `typesafe-
 
 ---
 
-## 6. Fase 2 — Cards Visuais de Produto & Envio Ordenado de Mídias
+## 6. Fase 2 — Cards Visuais Multi-Nicho & Envio Ordenado de Mídias
+
+### Estilo de Card por Nicho (`CatalogConfig.card_style`, 100% agnóstico!)
+- `card_style: Literal["auto", "retail_showcase", "service_clean", "conversational"] = "auto"`:
+  - **`auto`**: resolve automaticamente pelo segmento do tenant:
+    - `mattress`, `retail`, `pools`, `automotive`, `real_estate` → `retail_showcase`
+    - `psychology`, `clinic`, `dental`, `aesthetics`, `education`, `law`, `generic` → `service_clean`
+  - **`retail_showcase`** *(padrão loja física/produtos)*: Nome em negrito, subtítulo opcional (`SUBTÍTULO | MARCA`), specs limpas com ✅/☑️/❄️, rótulo opcional (`👉 *...*`), `💵 *À vista:*`, `💳 *No cartão:*`, `👉 *Parcelas*`.
+  - **`service_clean`** *(padrão clínicas/Vizzu/serviços/B2B)*: apresentação acolhedora e minimalista — Nome em negrito, subtítulo opcional (ex.: `INFANTIL (6 A 12 ANOS) | PRESENCIAL`), 2–3 detalhes objetivos (sessões, modalidade, duração), investimento e condições oficiais (sem excesso de emojis de varejo!).
+  - **`conversational`**: sem card rígido — texto corrido humano natural.
+- Todos os campos novos (`brand`, `subtitle`, `specs`, `combo_label`/`highlight_label`, `images`, `videos`, `video_wait_seconds`) são **opcionais e genéricos** — só renderizam no card se preenchidos, nunca prendendo o core a colchões!
 
 ### Schema de Mídia e Card em `CatalogItem` (`src/tools/tenant_data.py`)
 Campos opcionais retrocompatíveis:
-- `brand: str | None = None` (ex.: `"ORTOBOM"`)
-- `specs: list[str] = Field(default_factory=list)` (ex.: `["✅ Molas ensacadas", "✅ Suporte 130Kg", "❄️ Tecido Malha fria"]`)
-- `combo_label: str | None = None` (ex.: `"BASE + COLCHÃO"`)
+- `brand: str | None = None` (ex.: `"ORTOBOM"` ou profissional/linha)
+- `subtitle: str | None = None` (ex.: `"CASAL"` ou `"INFANTIL (6 A 12 ANOS)"`)
+- `specs: list[str] = Field(default_factory=list)` (ex.: `["✅ Molas ensacadas", "✅ Suporte 130Kg", "❄️ Tecido Malha fria"]` ou `["6 sessões presenciais", "Inclui devolutiva e laudo completo"]`)
+- `combo_label: str | None = None` (rótulo de destaque opcional, ex.: `"BASE + COLCHÃO"` ou `"PROTOCOLO COMPLETO"`)
 - `images: list[str] = Field(default_factory=list)` (URLs ou caminhos locais servidos)
 - `videos: list[str] = Field(default_factory=list)`
 - `video_wait_seconds: float = Field(default=6.0, ge=0.0, le=20.0)`

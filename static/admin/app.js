@@ -96,6 +96,12 @@
     ["balanced", "Equilibrado (Serviços / B2B / Odonto / Estética)"],
     ["empathetic_careful", "Acolhedor & Cuidadoso (Psicologia / Clínicas / Saúde / Jurídico)"],
   ];
+  const CARD_STYLE_OPTIONS = [
+    ["auto", "Automático por nicho (Recomendado)"],
+    ["retail_showcase", "Vitrine Varejo (retail_showcase — emojis, combo e parcelas)"],
+    ["service_clean", "Serviço / Clínica (service_clean — limpo e acolhedor)"],
+    ["conversational", "Conversacional puro (sem card estruturado)"],
+  ];
   const INTEGRATION_ICONS = { gemini: "sparkles", openai: "mic", waha: "message-circle", astracalls: "phone", chatwoot: "messages", ghl: "workflow" };
 
   const SELECTED_TENANT_KEY = "lobo_selected_tenant";
@@ -775,7 +781,14 @@
           if (m.role === "system") return `<div class="bubble system">${esc(m.text)}</div>`;
           const cls = `bubble ${m.role === "lead" ? "out" : "in"}${m.pending ? " pending" : ""}${m.handoff ? " handoff" : ""}`;
           const tick = m.role === "lead" ? (m.pending ? ico("clock") : " ✓✓") : "";
-          return `<div class="${cls}">${md(m.text)}<span class="meta">${esc(m.time)}${tick}</span></div>`;
+          const mediaHtml = m.media_plan
+            ? `<div class="pg-media-strip">
+                ${(m.media_plan.images || []).map((u) => `<img class="pg-media-thumb" src="${esc(u)}" alt="Imagem do item">`).join("")}
+                ${(m.media_plan.videos || []).map(() => `<span class="pg-media-badge">${ico("play")}Vídeo</span>`).join("")}
+                ${(m.media_plan.videos || []).length ? `<span class="pg-media-badge">⏱️ Pausa ${esc(m.media_plan.video_wait_seconds ?? 6)}s → Card</span>` : ""}
+              </div>`
+            : "";
+          return `<div class="${cls}">${mediaHtml}${md(m.text)}<span class="meta">${esc(m.time)}${tick}</span></div>`;
         }).join("") + (S.pg.busy ? `<div class="typing"><span></span><span></span><span></span></div>` : "")
         : `<div class="bubble system">Converse como se fosse o lead. Mensagens enviadas em sequência são agrupadas pelo debounce em 1 único turno.</div>`;
       body.scrollTop = body.scrollHeight;
@@ -839,7 +852,7 @@
         return;
       }
       const t = r.data;
-      if (t.reply_text) pgChat().push({ role: "ia", text: t.reply_text, time: nowTime(), handoff: t.status === "handoff" });
+      if (t.reply_text) pgChat().push({ role: "ia", text: t.reply_text, media_plan: t.media_plan || null, time: nowTime(), handoff: t.status === "handoff" });
       if (t.status === "silenced") pgChat().push({ role: "system", text: `🔇 IA silenciada (${t.silence_reason || "humano ativo"}) — use Limpar para recomeçar.` });
       if (t.status === "handoff") pgChat().push({ role: "system", text: `🟡 Handoff humano acionado (${t.handoff_reason}). IA pausada para este contato.` });
       renderChat();
@@ -1749,6 +1762,7 @@
           ${field("CRM Nativo", sel("tenant.crm_provider", ["chatwoot", "ghl", "none"], 'data-act="crm-provider"'))}
           ${field("Modelo de IA", selPairs("tenant.llm_model", LLM_MODEL_OPTIONS, "gemini-3.8-flash"))}
           ${field("Intensidade Comercial (SDR)", selPairs("tenant.sales_intensity", SALES_INTENSITY_OPTIONS, "", 'data-type="str?"'), "span-2")}
+          ${field("Papel na abertura (Turno 1 — opcional)", inp("tenant.agent_greeting_role", "str?", 'placeholder="ex.: Sou o consultor de atendimento aqui da loja."'), "span-2")}
           ${field("Chave HMAC / Secret do Webhook", inp("tenant.webhook_secret", "str?", 'placeholder="opcional (sobrescreve .env)"'), "span-2")}
           <label class="field">
             <span class="row-between"><span>Silêncio para fechar o lote</span><strong id="tn-silence-val" class="mono num-badge">${esc(t.debounce_silence_seconds ?? S.overview?.debounce?.silence_seconds ?? 8)}s</strong></span>
@@ -1775,13 +1789,16 @@
 
       <article class="card section" id="tn-sec-catalogo">
         <div class="card-head"><h2>${ico("bag")}Catálogo &amp; Preços</h2><button class="btn btn-success btn-sm" data-act="new-item">${ico("plus")}Novo produto/serviço</button></div>
+        <div class="form-grid cols-3" style="margin-bottom:12px">
+          ${field("Estilo visual de Card (WhatsApp)", selPairs("catalog.card_style", CARD_STYLE_OPTIONS, "auto"), "span-2")}
+          ${field("Validade máxima do preço (dias)", inp("catalog.price_max_age_days", "int?", 'type="number" min="1" placeholder="sem validade"'))}
+        </div>
         <div class="table-wrap"><table class="table">
           <thead><tr><th>Código</th><th>Nome / categoria</th><th class="num">Preço</th><th class="num">Parcelas</th><th class="num">À vista</th><th>Estoque</th><th></th></tr></thead>
           <tbody>${catalogRows}</tbody>
         </table></div>
         <div class="form-grid cols-3">
-          ${field("Validade máxima do preço (dias)", inp("catalog.price_max_age_days", "int?", 'type="number" min="1" placeholder="sem validade"'))}
-          <label class="field span-2"><span>Sinônimos de busca</span>
+          <label class="field span-3"><span>Sinônimos de busca</span>
             <textarea id="tn-synonyms" rows="4" class="mono" placeholder="casal: 138x188, duplo">${esc(synonymsText())}</textarea><small class="hint">Um por linha, no formato <code>termo: sinônimo1, sinônimo2</code>.</small></label>
         </div>
       </article>
@@ -2301,6 +2318,106 @@
       // ------------------------------------------------------------------ modal item
       const F = (form, name) => form.elements.namedItem(name);
       let editingIndex = null;
+
+      function resolvedCardStyle() {
+        const chosen = S.draft?.catalog?.card_style || "auto";
+        if (chosen !== "auto") return chosen;
+        const seg = S.draft?.tenant?.segment || "generic";
+        if (["mattress", "retail", "automotive", "real_estate"].includes(seg)) return "retail_showcase";
+        if (["psychology", "clinic", "dental", "aesthetics", "law", "education", "pools"].includes(seg)) return "service_clean";
+        return "conversational";
+      }
+
+      function renderItemCardPreview() {
+        const f = $("#form-item");
+        const box = $("#item-card-preview");
+        if (!f || !box) return;
+        const style = resolvedCardStyle();
+        if (style === "conversational") {
+          box.textContent = "(Estilo 'conversacional' selecionado: o agente responde em texto corrido natural sem card estruturado.)";
+          return;
+        }
+        const name = F(f, "name").value.trim() || "Nome do Item";
+        const brand = F(f, "brand")?.value.trim() || "";
+        const sub = F(f, "subtitle")?.value.trim() || brand || "";
+        const combo = F(f, "combo_label")?.value.trim() || "";
+        const specs = (F(f, "specs")?.value || "").split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 6);
+        const onReq = F(f, "on_request").checked;
+        const amount = onReq ? null : parseMoney(F(f, "amount").value);
+        const cash = onReq ? null : parseMoney(F(f, "cash_amount").value);
+        const nInst = Number(F(f, "max_installments").value) || 1;
+        const intFree = F(f, "interest_free").checked;
+        const fmtBrl = (v) => (v == null ? "R$ —" : v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }));
+
+        if (style === "retail_showcase") {
+          const blocks = [`*${name}*`];
+          if (sub) blocks.push(sub.toUpperCase());
+          if (specs.length) blocks.push(specs.map((s) => `✅ ${s}`).join("\n"));
+          if (combo) blocks.push(`👉 *${combo}*`);
+          if (amount != null) {
+            if (cash != null && cash !== amount) {
+              blocks.push(`💵 *À vista:* ${fmtBrl(cash)}\n💳 *No cartão:* ${fmtBrl(amount)}`);
+            } else {
+              blocks.push(`💵 *Valor:* ${fmtBrl(amount)}`);
+            }
+            if (nInst > 1) {
+              blocks.push(intFree ? `👉 *Até ${nInst}x de ${fmtBrl(amount / nInst)} no cartão de crédito sem juros*`
+                : `👉 *Parcelamento:* em até ${nInst}x no cartão (com juros da operadora)`);
+            }
+          }
+          box.textContent = blocks.join("\n\n");
+        } else {
+          const head = sub ? `*${name}*\n${sub}` : `*${name}*`;
+          const blocks = [head];
+          if (specs.length) blocks.push(specs.map((s) => `• ${s}`).join("\n"));
+          if (amount != null) {
+            const lines = [`Investimento: ${fmtBrl(amount)}`];
+            if (cash != null && cash !== amount) lines.push(`À vista: ${fmtBrl(cash)}`);
+            if (nInst > 1) {
+              lines.push(intFree ? `Parcelamento: em até ${nInst}x de ${fmtBrl(amount / nInst)} no cartão sem juros`
+                : `Parcelamento: em até ${nInst}x no cartão (com juros)`);
+            }
+            blocks.push(lines.join("\n"));
+          }
+          box.textContent = blocks.join("\n\n");
+        }
+      }
+
+      async function uploadItemMedia(fileInput, targetField) {
+        const files = Array.from(fileInput.files || []);
+        if (!files.length || !S.draft?.tenant?.tenant_id) return;
+        const f = $("#form-item");
+        let iid = F(f, "item_id").value.trim();
+        if (!iid) {
+          iid = (F(f, "name").value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")) || "item";
+          F(f, "item_id").value = iid;
+        }
+        const headers = S.token ? { "X-Admin-Token": S.token } : {};
+        for (const file of files) {
+          const fd = new FormData();
+          fd.append("file", file);
+          const res = await fetch(
+            `/api/admin/tenants/${encodeURIComponent(S.draft.tenant.tenant_id)}/catalog/${encodeURIComponent(iid)}/media`,
+            { method: "POST", headers, body: fd },
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            toast("err", "Falha no upload de mídia", data.detail || `HTTP ${res.status}`);
+            continue;
+          }
+          const area = F(f, targetField);
+          const cur = area.value.split("\n").map((s) => s.trim()).filter(Boolean);
+          cur.push(data.url);
+          area.value = cur.join("\n");
+          toast("ok", "Mídia enviada", data.filename);
+        }
+        fileInput.value = "";
+        renderItemCardPreview();
+      }
+      $("#item-img-upload")?.addEventListener("change", (ev) => uploadItemMedia(ev.target, "images"));
+      $("#item-vid-upload")?.addEventListener("change", (ev) => uploadItemMedia(ev.target, "videos"));
+      $("#form-item").addEventListener("input", renderItemCardPreview);
+
       function openItem(index) {
         editingIndex = index;
         const it = index === null ? { item_id: "", name: "", category: "", price: { amount: null, max_installments: 1, interest_free: true }, in_stock: true, active: true }
@@ -2311,6 +2428,13 @@
         F(f, "item_id").value = it.item_id || "";
         F(f, "name").value = it.name || "";
         F(f, "category").value = it.category || "";
+        F(f, "brand").value = it.brand || "";
+        F(f, "subtitle").value = it.subtitle || "";
+        F(f, "combo_label").value = it.combo_label || "";
+        F(f, "specs").value = (it.specs || []).join("\n");
+        F(f, "images").value = (it.images || []).join("\n");
+        F(f, "videos").value = (it.videos || []).join("\n");
+        F(f, "video_wait_seconds").value = it.video_wait_seconds ?? 6;
         F(f, "tags").value = (it.tags || []).join(", ");
         F(f, "description").value = it.description || "";
         F(f, "attributes").value = Object.entries(it.attributes || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
@@ -2326,6 +2450,7 @@
         F(f, "variants").value = it.variants?.length ? JSON.stringify(it.variants, null, 2) : "";
         f.dataset.original = JSON.stringify(it);
         toggleOnRequest();
+        renderItemCardPreview();
         $("#dlg-item").showModal();
       }
       function toggleOnRequest() {
@@ -2376,11 +2501,19 @@
           price.updated_at = new Date().toISOString();
         }
         Object.keys(price).forEach((k) => { if (price[k] === null) delete price[k]; });
+        const splitLines = (s) => String(s || "").split("\n").map((x) => x.trim()).filter(Boolean);
         const item = {
           ...original,
           item_id: F(f, "item_id").value.trim(),
           name: F(f, "name").value.trim(),
           category: F(f, "category").value.trim(),
+          brand: F(f, "brand")?.value.trim() || null,
+          subtitle: F(f, "subtitle")?.value.trim() || null,
+          combo_label: F(f, "combo_label")?.value.trim() || null,
+          specs: splitLines(F(f, "specs")?.value),
+          images: splitLines(F(f, "images")?.value).slice(0, 5),
+          videos: splitLines(F(f, "videos")?.value).slice(0, 2),
+          video_wait_seconds: Math.max(0, Math.min(20, Number(F(f, "video_wait_seconds")?.value ?? 6) || 0)),
           description: F(f, "description").value.trim(),
           attributes,
           tags: F(f, "tags").value.split(",").map((x) => x.trim()).filter(Boolean),

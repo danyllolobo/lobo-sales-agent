@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import uuid
+from email.parser import BytesParser
+from email.policy import default as email_policy
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,12 +41,13 @@ from src.core.schemas import (
     OutgoingMessage,
     Provider,
     TenantId,
+    effective_greeting_role,
     effective_sales_intensity,
     mask_phone,
     normalize_phone,
     utcnow,
 )
-from src.tools.tenant_data import TenantData, stamp_missing_price_dates
+from src.tools.tenant_data import TenantData, effective_card_style, stamp_missing_price_dates
 
 logger = logging.getLogger("lobo.admin")
 
@@ -199,6 +204,10 @@ def _tenant_summary(t: TenantData) -> dict[str, Any]:
         "llm_model": t.tenant.llm_model,
         "sales_intensity": t.tenant.sales_intensity,
         "effective_sales_intensity": effective_sales_intensity(t.tenant),
+        "agent_greeting_role": t.tenant.agent_greeting_role,
+        "effective_greeting_role": effective_greeting_role(t.tenant),
+        "card_style": t.catalog.card_style,
+        "effective_card_style": effective_card_style(t.catalog, t.tenant.segment),
         "items": len(t.catalog.items),
         "delivery_zones": len(t.delivery.zones),
         "services": len(t.calendar.services) if t.calendar else 0,
@@ -426,6 +435,122 @@ async def tenants_create(request: Request, payload: dict[str, Any] = Body(...)) 
 async def tenants_update(request: Request, tenant_id: TenantId, payload: dict[str, Any] = Body(...)) -> Any:
     _tenant_or_404(request, tenant_id)
     return await _save_tenant(request, payload, create=False, path_id=tenant_id)
+
+
+_IMAGE_MEDIA_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_VIDEO_MEDIA_EXTS: frozenset[str] = frozenset({".mp4", ".mov", ".webm"})
+_MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
+_MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+def _sniff_media_kind(ext: str, raw: bytes) -> Literal["image", "video"] | None:
+    if ext in _IMAGE_MEDIA_EXTS:
+        if ext == ".png" and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image"
+        if ext in (".jpg", ".jpeg") and raw.startswith(b"\xff\xd8\xff"):
+            return "image"
+        if ext == ".webp" and len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return "image"
+        return None
+    if ext in _VIDEO_MEDIA_EXTS:
+        if ext in (".mp4", ".mov") and len(raw) >= 12 and b"ftyp" in raw[4:16]:
+            return "video"
+        if ext == ".webm" and raw.startswith(b"\x1a\x45\xdf\xa3"):
+            return "video"
+        return None
+    return None
+
+
+@router.post("/tenants/{tenant_id}/catalog/{item_id}/media")
+async def catalog_media_upload(request: Request, tenant_id: TenantId, item_id: str) -> dict[str, Any]:
+    """Recebe upload multipart (`file`) de imagem (<=5MB) ou vídeo (<=25MB) e salva sob `media_dir/catalog/<tenant_id>/`."""
+    _tenant_or_404(request, tenant_id)
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", item_id) or ".." in item_id:
+        raise HTTPException(status_code=422, detail="item_id inválido para upload de mídia")
+
+    content_type = request.headers.get("content-type") or ""
+    if "multipart/form-data" not in content_type.lower():
+        raise HTTPException(status_code=415, detail="Envie o arquivo via multipart/form-data (campo 'file').")
+
+    body = await request.body()
+    if len(body) > _MAX_VIDEO_UPLOAD_BYTES + 1024 * 256:
+        raise HTTPException(status_code=413, detail="Arquivo excede o limite máximo de 25 MB.")
+
+    raw_mime = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + body
+    parsed = BytesParser(policy=email_policy).parsebytes(raw_mime)
+    if not parsed.is_multipart():
+        raise HTTPException(status_code=400, detail="Corpo multipart inválido.")
+
+    uploaded_filename: str | None = None
+    uploaded_bytes: bytes | None = None
+    for part in parsed.iter_parts():
+        if part.get_param("name", header="content-disposition") == "file":
+            uploaded_filename = part.get_filename() or ""
+            payload_bytes = part.get_payload(decode=True)
+            if isinstance(payload_bytes, bytes):
+                uploaded_bytes = payload_bytes
+            break
+
+    if uploaded_bytes is None or not uploaded_bytes:
+        raise HTTPException(status_code=422, detail="Campo 'file' obrigatório e não pode estar vazio.")
+
+    ext = os.path.splitext((uploaded_filename or "").strip().lower())[1]
+    kind = _sniff_media_kind(ext, uploaded_bytes)
+    if kind is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Formato ou assinatura binária inválida. Imagens: .jpg, .png, .webp; Vídeos: .mp4, .mov, .webm.",
+        )
+    if kind == "image" and len(uploaded_bytes) > _MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Imagem excede o limite de 5 MB.")
+    if kind == "video" and len(uploaded_bytes) > _MAX_VIDEO_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Vídeo excede o limite de 25 MB.")
+
+    safe_prefix = re.sub(r"[^a-z0-9_-]", "-", item_id.lower()).strip("-")[:40] or "item"
+    safe_name = f"{safe_prefix}-{uuid.uuid4().hex[:8]}{ext}"
+    st = _state(request)
+    tenant_root = (st.settings.media_dir / "catalog" / tenant_id).resolve()
+    tenant_root.mkdir(parents=True, exist_ok=True)
+    target = (tenant_root / safe_name).resolve()
+    if not target.is_relative_to(tenant_root):
+        raise HTTPException(status_code=400, detail="Caminho de destino inválido.")
+    target.write_bytes(uploaded_bytes)
+
+    return {
+        "url": f"/media/catalog/{tenant_id}/{safe_name}",
+        "filename": safe_name,
+        "kind": kind,
+        "bytes": len(uploaded_bytes),
+    }
+
+
+@router.delete("/tenants/{tenant_id}/catalog/{item_id}/media")
+async def catalog_media_delete(
+    request: Request,
+    tenant_id: TenantId,
+    item_id: str,
+    url: str = "",
+) -> dict[str, Any]:
+    """Remove mídia local do catálogo quando pertence ao `tenant_id`."""
+    _tenant_or_404(request, tenant_id)
+    prefix = f"/media/catalog/{tenant_id}/"
+    clean_url = (url or "").strip()
+    if not clean_url.startswith(prefix):
+        raise HTTPException(status_code=422, detail="URL de mídia inválida para este cliente.")
+    filename = clean_url[len(prefix) :]
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", filename) or ".." in filename:
+        raise HTTPException(status_code=422, detail="Nome de arquivo inválido.")
+
+    st = _state(request)
+    tenant_root = (st.settings.media_dir / "catalog" / tenant_id).resolve()
+    target = (tenant_root / filename).resolve()
+    if not target.is_relative_to(tenant_root):
+        raise HTTPException(status_code=422, detail="Caminho inválido.")
+    deleted_file = False
+    if target.is_file():
+        target.unlink()
+        deleted_file = True
+    return {"deleted": True, "file_removed": deleted_file, "item_id": item_id, "url": clean_url}
 
 
 # --------------------------------------------------------------------------- #

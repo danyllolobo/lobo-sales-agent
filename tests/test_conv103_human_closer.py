@@ -67,7 +67,6 @@ BANNED_AI_PATTERNS: tuple[str, ...] = (
     "em resumo",
     "não apenas",
     "nao apenas",
-    "sou o consultor aqui da loja",
     "orçamento personalizado certinho",
     "orcamento personalizado certinho",
     "showroom incrível",
@@ -231,7 +230,8 @@ async def test_conv103_four_turns_end_to_end_human_closer(store: JsonTenantDataS
     _assert_clean_human_ptbr(t4.reply_text)
     assert "Colchão Ortopédico D45 Premium King" in t4.reply_text
     assert "R$ 3.699,00" in t4.reply_text
-    assert "10x de R$ 369,90 sem juros" in t4.reply_text
+    assert "10x de R$ 369,90" in t4.reply_text
+    assert "sem juros" in t4.reply_text
     assert "R$ 3.514,05" in t4.reply_text
     assert "bairro" in t4.reply_text.lower() or "tavares bastos" in t4.reply_text.lower()
 

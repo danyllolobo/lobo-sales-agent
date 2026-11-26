@@ -25,9 +25,12 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agent.graph import LeadConversationStore
+from src.agent.jev_guard import load_session_authorized_prices, verify_no_unbacked_prices
+from src.config import Settings
 from src.core.schemas import (
     PLAN_SPECS,
     FollowUpStep,
@@ -40,11 +43,12 @@ from src.core.schemas import (
     TenantConfig,
     default_followup_steps,
     mask_phone,
+    sanitize_whatsapp_formatting,
     utcnow,
 )
 from src.gateways.base import WhatsAppGateway
 from src.tools.handoff import AIPauseRegistry
-from src.tools.tenant_data import TenantDataStore
+from src.tools.tenant_data import TenantData, TenantDataStore
 
 logger = logging.getLogger("lobo.agent.followup")
 
@@ -219,6 +223,40 @@ def build_followup_message(
     )
 
 
+_STRATEGY_OBJECTIVES: dict[str, str] = {
+    "warm_check": (
+        "Etapa 1 (Retomada quente no mesmo dia): retome exatamente o gancho aberto da última conversa "
+        "(modelo, idade, serviço, dúvida ou entrega pendente) em tom leve, sem pressão."
+    ),
+    "value_reinforce": (
+        "Etapa 2 (Reforço de valor): agregue um benefício real da empresa (garantia, entrega, parcelamento "
+        "autorizado ou abertura na agenda) conectado ao que o cliente já contou."
+    ),
+    "objection_break": (
+        "Etapa 3 (Destravar com respeito): reconheça a correria e faça UMA pergunta simples para saber se "
+        "o cliente ainda busca a solução agora ou prefere deixar mais pra frente."
+    ),
+    "breakup": (
+        "Etapa 4 (Despedida elegante sem pressão): avise com carinho que vai encerrar o contato por aqui "
+        "para não incomodar, deixando a porta aberta caso queira retomar no futuro."
+    ),
+}
+
+
+def _extract_llm_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts).strip()
+    return str(content or "").strip()
+
+
 class FollowUpService:
     """Serviço de varredura e disparo da Régua Progressiva de Follow-up."""
 
@@ -230,6 +268,9 @@ class FollowUpService:
         pause_registry: AIPauseRegistry,
         gateway_resolver: Callable[[Any], WhatsAppGateway],
         buffer: Any | None = None,
+        llm: BaseChatModel | None = None,
+        settings: Settings | None = None,
+        llm_timeout_seconds: float = 8.0,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._store = store
@@ -237,7 +278,138 @@ class FollowUpService:
         self._pause = pause_registry
         self._gateway_resolver = gateway_resolver
         self._buffer = buffer
+        self._llm = llm
+        self._settings = settings
+        self._llm_timeout_seconds = max(0.5, float(llm_timeout_seconds))
         self._clock = clock
+
+    def _resolve_followup_llm(self, t_cfg: TenantConfig) -> BaseChatModel | None:
+        """Resolve o LLM contextual para follow-up (respeitando overrides e testes determinísticos)."""
+        from src.agent.nodes import DeterministicSalesChatModel, create_gemini_chat_model
+
+        if self._settings is not None and not self._settings.is_test:
+            preferred = (t_cfg.llm_model or "").strip()
+            default_model = (self._settings.gemini_model or "gemini-3.8-flash").strip()
+            if (
+                self._llm is not None
+                and not isinstance(self._llm, DeterministicSalesChatModel)
+                and (not preferred or preferred == "default" or preferred == default_model)
+            ):
+                return self._llm
+            if preferred and preferred != "default":
+                candidate = create_gemini_chat_model(self._settings, model_name=preferred)
+                if not isinstance(candidate, DeterministicSalesChatModel):
+                    return candidate
+        if self._llm is not None and not isinstance(self._llm, DeterministicSalesChatModel):
+            return self._llm
+        return None
+
+    async def generate_contextual_followup_message(
+        self,
+        lead: LeadProfile,
+        tenant: TenantData,
+        history: list[Any],
+        *,
+        step: FollowUpStep,
+    ) -> tuple[str, str]:
+        """Gera follow-up cirúrgico via IA lendo o histórico real, com guarda anti-alucinação de preço e fallback."""
+        t_cfg = tenant.tenant
+        if step.custom_message and step.custom_message.strip():
+            return (
+                build_followup_message(lead, t_cfg.display_name, t_cfg.segment, step=step),
+                "custom_template",
+            )
+
+        llm = self._resolve_followup_llm(t_cfg)
+        if llm is None:
+            return (
+                build_followup_message(lead, t_cfg.display_name, t_cfg.segment, step=step),
+                "deterministic_fallback",
+            )
+
+        first_name = _extract_first_name(lead.name)
+        recent_msgs = list(history or [])[-14:]
+        transcript_lines: list[str] = []
+        for msg in recent_msgs:
+            role_label = "Cliente" if isinstance(msg, HumanMessage) else "Você (Atendente)"
+            raw = _extract_llm_text(getattr(msg, "content", ""))
+            if raw:
+                transcript_lines.append(f"[{role_label}]: {raw[:420]}")
+        transcript = "\n".join(transcript_lines) or "(sem mensagens anteriores)"
+
+        attrs_clean = {
+            k: v
+            for k, v in sorted((lead.attributes or {}).items())
+            if k not in ("whatsapp_push_name", "followup_history") and not k.startswith("_") and v
+        }
+        session_prices = sorted(load_session_authorized_prices(lead))
+        prior_openings = [
+            str(ev.get("message") or "").splitlines()[0][:90]
+            for ev in _load_followup_history(lead)
+            if ev.get("event") == "sent" and ev.get("message")
+        ]
+
+        strategy_guide = _STRATEGY_OBJECTIVES.get(step.strategy, _STRATEGY_OBJECTIVES["warm_check"])
+        sys_prompt = (
+            f"Você é o atendente humano da empresa {t_cfg.display_name} (segmento: {t_cfg.segment.value}) "
+            "escrevendo UMA mensagem curta de retomada (follow-up) no WhatsApp PT-BR.\n"
+            "REGRAS OBRIGATÓRIAS:\n"
+            "1. Leia o histórico real e continue EXATAMENTE do ponto onde a conversa parou — NUNCA repita "
+            "perguntas que o cliente já respondeu nem comece com frases genéricas como 'passando para saber se conseguiu ver as opções' "
+            "se já houver contexto específico.\n"
+            "2. Escreva de 1 a 3 linhas curtas em português natural de WhatsApp, máximo 1 pergunta no final.\n"
+            "3. PROIBIDO: duplo asterisco (**), travessão (—), linguagem de sistema ('cadastrado', 'no sistema'), "
+            "e aberturas repetidas já usadas antes.\n"
+            "4. VERDADE DE PREÇOS: Só cite valores em R$ que estejam literalmente em `session_authorized_prices` "
+            "(se estiver vazio, NÃO cite nenhum número de R$ ou parcela)."
+        )
+        user_prompt = (
+            f"Etapa atual: {step.label} ({strategy_guide})\n"
+            f"Nome do cliente: {first_name or 'não informado (não invente nome)'}\n"
+            f"Atributos coletados: {json.dumps(attrs_clean, ensure_ascii=False)}\n"
+            f"Preços autorizados na sessão: {json.dumps(session_prices, ensure_ascii=False)}\n"
+            f"Aberturas anteriores de follow-up (NÃO repetir): {json.dumps(prior_openings, ensure_ascii=False)}\n\n"
+            f"Últimas mensagens da conversa:\n{transcript}\n\n"
+            "Escreva somente o texto final da mensagem de follow-up:"
+        )
+
+        try:
+            resp = await asyncio.wait_for(
+                llm.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
+                timeout=self._llm_timeout_seconds,
+            )
+            candidate = sanitize_whatsapp_formatting(_extract_llm_text(getattr(resp, "content", resp)))
+            prices_ok, unbacked = verify_no_unbacked_prices(
+                candidate, [], session_authorized_prices=session_prices
+            )
+            if not candidate or not prices_ok:
+                retry_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"[CORREÇÃO]: Sua tentativa anterior citou valor(es) não autorizado(s) ({', '.join(unbacked)}). "
+                    "Reescreva de forma curta e humana SEM inventar nenhum preço ou parcela fora de `session_authorized_prices`."
+                )
+                retry_resp = await asyncio.wait_for(
+                    llm.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=retry_prompt)]),
+                    timeout=self._llm_timeout_seconds,
+                )
+                candidate = sanitize_whatsapp_formatting(_extract_llm_text(getattr(retry_resp, "content", retry_resp)))
+                prices_ok, _ = verify_no_unbacked_prices(
+                    candidate, [], session_authorized_prices=session_prices
+                )
+            if candidate and prices_ok:
+                return candidate, "llm_contextual"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Fallback determinístico no follow-up contextual tenant=%s contato=%s (%s)",
+                lead.tenant_id,
+                mask_phone(lead.phone),
+                type(exc).__name__,
+            )
+
+        return (
+            build_followup_message(lead, t_cfg.display_name, t_cfg.segment, step=step),
+            "deterministic_fallback",
+        )
 
     @staticmethod
     def _parse_iso_dt(raw: Any) -> datetime | None:
@@ -400,7 +572,10 @@ class FollowUpService:
                 )
                 continue
 
-            text = build_followup_message(lead, t_cfg.display_name, t_cfg.segment, step=current_step)
+            _, conv_history = await self._conv_store.load(lead.tenant_id, lead.phone)
+            text, generation_mode = await self.generate_contextual_followup_message(
+                lead, tenant, conv_history, step=current_step
+            )
             candidate_info = {
                 "tenant_id": lead.tenant_id,
                 "phone": lead.phone,
@@ -410,6 +585,7 @@ class FollowUpService:
                 "total_steps": len(steps),
                 "step_label": current_step.label,
                 "strategy": current_step.strategy,
+                "generation_mode": generation_mode,
                 "required_minutes": required_minutes,
                 "elapsed_minutes": round(elapsed_minutes, 1),
                 "message": text,
@@ -468,6 +644,7 @@ class FollowUpService:
                         "step": followup_count + 1,
                         "label": current_step.label,
                         "strategy": current_step.strategy,
+                        "generation_mode": generation_mode,
                         "delay_minutes": required_minutes,
                         "message": text,
                         "message_id": res.message_id,

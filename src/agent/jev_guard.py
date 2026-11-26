@@ -335,15 +335,23 @@ _CATALOG_KEYWORDS: tuple[str, ...] = (
     "molas",
     "ensacada",
     "ensacadas",
+    "ensacda",
     "pocket",
+    "poket",
     "espuma",
     "ortopedico",
+    "ortopedco",
     "casal",
     "queen",
+    "quen",
+    "queem",
+    "quenn",
     "king",
     "solteirao",
     "viuva",
     "solteiro",
+    "soltero",
+    "souteiro",
     "firme",
     "mais firme",
     "macio",
@@ -506,22 +514,22 @@ def extract_lead_attributes(
         attrs["bairro"] = neighborhood_label
         attrs.setdefault("cidade", parent_city)
 
-    # Tamanho / tecnologia / conforto de colchão (detecta solteirão/viúva antes de solteiro)
+    # Tamanho / tecnologia / conforto de colchão (detecta solteirão/viúva antes de solteiro + erros comuns de digitação)
     for size, aliases in (
         ("solteirao", ("solteirao", "96x203", "0 96x2 03", "solteiro king")),
         ("viuva", ("viuva", "128x188", "1 28x1 88", "meio casal")),
         ("casal", ("casal", "138x188")),
-        ("queen", ("queen", "158x198")),
+        ("queen", ("queen", "quen", "queem", "quenn", "158x198")),
         ("king", ("king", "193x203")),
-        ("solteiro", ("solteiro", "88x188")),
+        ("solteiro", ("solteiro", "soltero", "souteiro", "88x188")),
     ):
         if any(f" {a} " in norm for a in aliases):
             attrs["tamanho"] = size
             break
 
-    if any(t in norm for t in (" mola ", " molas ", " pocket ", " ensacada ", " ensacadas ")):
+    if any(t in norm for t in (" mola ", " molas ", " pocket ", " poket ", " ensacada ", " ensacadas ", " ensacda ")):
         attrs["tecnologia"] = "molas ensacadas"
-    elif " ortopedico " in norm or " ortopedica " in norm:
+    elif any(t in norm for t in (" ortopedico ", " ortopedica ", " ortopedco ")):
         attrs["tecnologia"] = "ortopédico"
     elif " espuma " in norm or " d33 " in norm or " d45 " in norm:
         attrs["tecnologia"] = "espuma"

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -228,6 +230,8 @@ def create_app(
             pause_registry=pause_registry,
             gateway_resolver=lambda p: get_gateway_for(app, p),
             buffer=buffer,
+            llm=llm,
+            settings=settings,
         )
         app.state.followup_scheduler = FollowUpScheduler(
             app.state.followup,
@@ -403,6 +407,41 @@ def create_app(
         if session_started:
             summary["sandbox_session_started"] = True
         return JSONResponse(content=summary)
+
+    _PUBLIC_MEDIA_MIMES: dict[str, str] = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+    }
+
+    @app.get("/media/catalog/{tenant_id}/{filename}")
+    async def serve_catalog_media(tenant_id: str, filename: str):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", tenant_id):
+            raise HTTPException(status_code=404, detail="Mídia não encontrada")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", filename) or ".." in filename:
+            raise HTTPException(status_code=404, detail="Mídia não encontrada")
+        ext = os.path.splitext(filename.lower())[1]
+        media_type = _PUBLIC_MEDIA_MIMES.get(ext)
+        if not media_type:
+            raise HTTPException(status_code=404, detail="Mídia não encontrada")
+
+        tenant_root = (settings.media_dir / "catalog" / tenant_id).resolve()
+        target = (tenant_root / filename).resolve()
+        if not target.is_relative_to(tenant_root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Mídia não encontrada")
+
+        return FileResponse(
+            target,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     return app
 

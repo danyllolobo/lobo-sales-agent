@@ -14,6 +14,7 @@ Segurança:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -24,11 +25,12 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Protocol
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.core.exceptions import ConfigurationError, TenantNotFoundError
-from src.core.schemas import CRMProvider, TenantConfig
+from src.core.schemas import CRMProvider, Segment, TenantConfig
 
 logger = logging.getLogger("lobo.tenant_data")
 
@@ -74,11 +76,97 @@ class PriceInfo(_Strict):
         return self
 
 
+CardStyle = Literal["auto", "retail_showcase", "service_clean", "conversational"]
+ResolvedCardStyle = Literal["retail_showcase", "service_clean", "conversational"]
+
+_ALLOWED_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_ALLOWED_VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mov", ".webm"})
+_RETAIL_CARD_SEGMENTS: frozenset[Segment] = frozenset(
+    {Segment.MATTRESS, Segment.RETAIL, Segment.AUTOMOTIVE, Segment.REAL_ESTATE}
+)
+_SERVICE_CARD_SEGMENTS: frozenset[Segment] = frozenset(
+    {
+        Segment.PSYCHOLOGY,
+        Segment.CLINIC,
+        Segment.DENTAL,
+        Segment.AESTHETICS,
+        Segment.LAW,
+        Segment.EDUCATION,
+        Segment.POOLS,
+    }
+)
+
+
+def effective_card_style(catalog: CatalogConfig, segment: Segment = Segment.GENERIC) -> ResolvedCardStyle:
+    """Resolve o estilo visual de card de apresentação de item para o nicho/configuração."""
+    if catalog.card_style in ("retail_showcase", "service_clean", "conversational"):
+        return catalog.card_style
+    if segment in _RETAIL_CARD_SEGMENTS:
+        return "retail_showcase"
+    if segment in _SERVICE_CARD_SEGMENTS:
+        return "service_clean"
+    return "conversational"
+
+
+def validate_catalog_media_url(raw: str, *, media_kind: Literal["image", "video"]) -> str:
+    """Valida URL externa (http/https segura) ou caminho relativo interno (`/media/catalog/...`)."""
+    url = (raw or "").strip()
+    if not url:
+        raise ValueError("URL de mídia vazia")
+    lower = url.lower()
+    if lower.startswith(("javascript:", "data:", "vbscript:", "file:")):
+        raise ValueError(f"esquema de URL não permitido: {url}")
+    if ".." in url or "\\" in url:
+        raise ValueError(f"caminho de mídia inválido: {url}")
+
+    allowed_exts = _ALLOWED_IMAGE_EXTS if media_kind == "image" else _ALLOWED_VIDEO_EXTS
+    if url.startswith("/media/catalog/"):
+        path_only = url.split("?", 1)[0].split("#", 1)[0]
+        ext = os.path.splitext(path_only.lower())[1]
+        if ext not in allowed_exts:
+            raise ValueError(f"extensão não suportada para {media_kind}: {ext or '(sem extensão)'}")
+        return url
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"URL de mídia deve começar com https://, http:// ou /media/catalog/: {url}")
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith(".local"):
+        raise ValueError(f"host de mídia não permitido: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            raise ValueError(f"IP privado/interno não permitido em URL de mídia: {host}")
+    except ValueError as exc:
+        if "não permitido" in str(exc):
+            raise
+
+    ext = os.path.splitext(parsed.path.lower())[1]
+    if ext and ext not in allowed_exts:
+        raise ValueError(f"extensão não suportada para {media_kind}: {ext}")
+    return url
+
+
 class ItemVariant(_Strict):
     code: str = Field(min_length=1)
     name: str
     price: PriceInfo
     in_stock: bool = True
+    subtitle: str | None = Field(default=None, max_length=160)
+    combo_label: str | None = Field(default=None, max_length=120)
+    images: list[str] = Field(default_factory=list, max_length=5)
+    videos: list[str] = Field(default_factory=list, max_length=2)
+
+    @field_validator("images")
+    @classmethod
+    def _validate_images(cls, values: list[str]) -> list[str]:
+        return [validate_catalog_media_url(v, media_kind="image") for v in values if (v or "").strip()]
+
+    @field_validator("videos")
+    @classmethod
+    def _validate_videos(cls, values: list[str]) -> list[str]:
+        return [validate_catalog_media_url(v, media_kind="video") for v in values if (v or "").strip()]
 
 
 class CatalogItem(_Strict):
@@ -86,6 +174,13 @@ class CatalogItem(_Strict):
     name: str
     category: str
     description: str = ""
+    brand: str | None = Field(default=None, max_length=80)
+    subtitle: str | None = Field(default=None, max_length=160)
+    specs: list[str] = Field(default_factory=list, max_length=12)
+    combo_label: str | None = Field(default=None, max_length=120)
+    images: list[str] = Field(default_factory=list, max_length=5)
+    videos: list[str] = Field(default_factory=list, max_length=2)
+    video_wait_seconds: float = Field(default=6.0, ge=0.0, le=20.0)
     attributes: dict[str, str] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
     price: PriceInfo
@@ -94,6 +189,21 @@ class CatalogItem(_Strict):
     in_stock: bool = True
     active: bool = True
 
+    @field_validator("images")
+    @classmethod
+    def _validate_images(cls, values: list[str]) -> list[str]:
+        return [validate_catalog_media_url(v, media_kind="image") for v in values if (v or "").strip()]
+
+    @field_validator("videos")
+    @classmethod
+    def _validate_videos(cls, values: list[str]) -> list[str]:
+        return [validate_catalog_media_url(v, media_kind="video") for v in values if (v or "").strip()]
+
+    @field_validator("specs")
+    @classmethod
+    def _clean_specs(cls, values: list[str]) -> list[str]:
+        return [v.strip() for v in values if isinstance(v, str) and v.strip()]
+
     def variant(self, code: str) -> ItemVariant | None:
         wanted = code.strip().lower()
         return next((v for v in self.variants if v.code.lower() == wanted), None)
@@ -101,6 +211,7 @@ class CatalogItem(_Strict):
 
 class CatalogConfig(_Strict):
     currency: Literal["BRL"] = "BRL"
+    card_style: CardStyle = "auto"
     price_max_age_days: int | None = Field(default=None, ge=1)  # None = sem checagem de validade
     synonyms: dict[str, list[str]] = Field(default_factory=dict)  # termo canônico → sinônimos
     items: list[CatalogItem] = Field(default_factory=list)

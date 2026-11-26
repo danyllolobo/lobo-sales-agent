@@ -15,7 +15,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from src.core.schemas import TenantId, utcnow
+from src.core.schemas import Segment, TenantId, utcnow
 from src.tools.geo import (
     GeoLookup,
     GeoResolution,
@@ -39,8 +39,11 @@ from src.tools.tenant_data import (
     CatalogItem,
     DeliveryConfig,
     DeliveryZone,
+    ItemVariant,
     PriceInfo,
+    ResolvedCardStyle,
     TenantDataStore,
+    effective_card_style,
 )
 
 # Palavras sem valor de busca em PT-BR (após normalização/singularização)
@@ -158,20 +161,169 @@ class DeliveryQueryInput(BaseModel):
     city: str = Field(min_length=2)
 
 
+# Tolerância determinística a erros comuns de digitação em WhatsApp
+_COMMON_TYPO_ALIASES: dict[str, str] = {
+    "quen": "queen",
+    "queem": "queen",
+    "quenn": "queen",
+    "soltero": "solteiro",
+    "souteiro": "solteiro",
+    "ortopedco": "ortopedico",
+    "ortopediko": "ortopedico",
+    "ensacda": "ensacada",
+    "ensacdas": "ensacada",
+    "poket": "pocket",
+    "avalicao": "avaliacao",
+    "psicoterpia": "psicoterapia",
+}
+
+
 # --------------------------------------------------------------------------- #
 # Busca textual determinística
 # --------------------------------------------------------------------------- #
 def tokenize(text: str) -> list[str]:
-    """Normaliza, singulariza plurais simples e remove stopwords."""
+    """Normaliza, corrige erros comuns de digitação, singulariza plurais simples e remove stopwords."""
     tokens = []
     for tok in normalize_text(text).split():
+        tok = _COMMON_TYPO_ALIASES.get(tok, tok)
         if tok in _STOPWORDS:
             continue
         if len(tok) > 3 and tok.endswith("s"):
             tok = tok[:-1]
+            tok = _COMMON_TYPO_ALIASES.get(tok, tok)
         if tok not in _STOPWORDS:
             tokens.append(tok)
     return tokens
+
+
+def _derive_card_specs(item: CatalogItem, *, max_specs: int = 6) -> list[str]:
+    """Extrai bullets curtos para card visual a partir de `item.specs` ou atributos/descrição."""
+    if item.specs:
+        return [s.strip() for s in item.specs if s.strip()][:max_specs]
+
+    bullets: list[str] = []
+    attrs = item.attributes or {}
+    skip_keys = {"tamanho", "size", "marca", "brand", "idade", "faixa_etaria", "publico"}
+    for key, val in attrs.items():
+        clean_val = (val or "").strip()
+        if not clean_val or key.lower() in skip_keys:
+            continue
+        label = key.replace("_", " ").strip().capitalize()
+        if key.lower() in {"altura", "suporte", "molas", "tecnologia", "conforto", "sessoes", "sessões", "laudo", "devolutiva"}:
+            if clean_val.lower().startswith(("até", "inclui", "suporta", "mola", "espuma")):
+                bullets.append(clean_val)
+            elif key.lower() in {"sessoes", "sessões"} and clean_val.isdigit():
+                bullets.append(f"{clean_val} sessões")
+            else:
+                bullets.append(f"{label}: {clean_val}")
+        else:
+            bullets.append(f"{label}: {clean_val}")
+
+    if not bullets and item.description:
+        for seg in re.split(r"[.;\n]+", item.description):
+            part = _DEMO_PREFIX_RE.sub("", seg).strip(" -•")
+            if 6 <= len(part) <= 90:
+                bullets.append(part)
+            if len(bullets) >= max_specs:
+                break
+    return bullets[:max_specs]
+
+
+def _retail_bullet_icon(spec: str) -> str:
+    low = normalize_text(spec)
+    if any(k in low for k in ("malha", "fria", "gel", "fresh", "termic", "respir")):
+        return "❄️"
+    if any(k in low for k in ("conforto", "macio", "antialerg", "antifung", "acaro")):
+        return "☑️"
+    return "✅"
+
+
+def format_product_card(
+    item: CatalogItem,
+    *,
+    style: ResolvedCardStyle,
+    variant: ItemVariant | None = None,
+) -> str | None:
+    """Formata um card visual no padrão oficial do nicho, preservando estritamente a verdade de juros."""
+    if style == "conversational":
+        return None
+
+    price = variant.price if variant is not None else item.price
+    if price.amount is None:
+        return None
+
+    n = price.max_installments
+    installment = (price.amount / n).quantize(CENT, rounding=ROUND_HALF_UP)
+    card_formatted = format_brl(price.amount)
+    cash_formatted = format_brl(price.cash_amount) if price.cash_amount is not None else card_formatted
+    specs = _derive_card_specs(item)
+
+    if style == "retail_showcase":
+        sub_parts: list[str] = []
+        raw_sub = (variant.subtitle if variant and variant.subtitle else None) or item.subtitle
+        if raw_sub:
+            sub_parts.append(raw_sub.upper())
+        else:
+            size_attr = (variant.name if variant else None) or item.attributes.get("tamanho") or item.attributes.get("medida")
+            if size_attr:
+                sub_parts.append(size_attr.upper())
+            brand = (item.brand or item.attributes.get("marca") or "").strip()
+            if brand and brand.upper() not in " ".join(sub_parts):
+                sub_parts.append(brand.upper())
+        blocks: list[str] = [f"*{item.name}*"]
+        if sub_parts:
+            blocks.append(" | ".join(sub_parts))
+        if specs:
+            blocks.append("\n".join(f"{_retail_bullet_icon(s)} {s}" for s in specs))
+        combo = (variant.combo_label if variant and variant.combo_label else None) or item.combo_label
+        if combo:
+            blocks.append(f"👉 *{combo}*")
+
+        if price.cash_amount is not None and price.cash_amount != price.amount:
+            price_lines = [
+                f"💵 *À vista:* {cash_formatted}",
+                f"💳 *No cartão:* {card_formatted}",
+            ]
+        else:
+            price_lines = [f"💵 *Valor:* {card_formatted}"]
+        blocks.append("\n".join(price_lines))
+
+        if n > 1:
+            if price.interest_free:
+                blocks.append(f"👉 *Até {n}x de {format_brl(installment)} no cartão de crédito sem juros*")
+            else:
+                blocks.append(f"👉 *Parcelamento:* em até {n}x no cartão (com juros da operadora)")
+        return "\n\n".join(blocks)
+
+    # style == "service_clean"
+    raw_sub = (variant.subtitle if variant and variant.subtitle else None) or item.subtitle
+    if raw_sub:
+        header = f"*{item.name}*\n{raw_sub}"
+    else:
+        sub_bits = [
+            b
+            for b in (
+                item.attributes.get("idade") or item.attributes.get("faixa_etaria"),
+                item.attributes.get("modalidade") or item.attributes.get("formato"),
+            )
+            if b
+        ]
+        header = f"*{item.name}*\n{' | '.join(sub_bits)}" if sub_bits else f"*{item.name}*"
+
+    clean_blocks: list[str] = [header]
+    if specs:
+        clean_blocks.append("\n".join(f"• {s}" for s in specs))
+
+    inv_lines = [f"Investimento: {card_formatted}"]
+    if price.cash_amount is not None and price.cash_amount != price.amount:
+        inv_lines.append(f"À vista: {cash_formatted}")
+    if n > 1:
+        if price.interest_free:
+            inv_lines.append(f"Parcelamento: em até {n}x de {format_brl(installment)} no cartão sem juros")
+        else:
+            inv_lines.append(f"Parcelamento: em até {n}x no cartão com juros da operadora")
+    clean_blocks.append("\n".join(inv_lines))
+    return "\n\n".join(clean_blocks)
 
 
 def _synonym_map(catalog: CatalogConfig) -> dict[str, str]:
@@ -312,6 +464,7 @@ class CatalogService:
         tool = "search_catalog"
         data = self._store.get(tenant_id)
         catalog = data.catalog
+        segment = data.tenant.segment
         text = " ".join(filter(None, [query, *(keywords or [])])).strip()
         if not text and not category:
             return ToolResult.invalid(tool, tenant_id, "informe uma busca (query/keywords) ou categoria")
@@ -424,7 +577,7 @@ class CatalogService:
                     data={"results": [], "total": 0},
                     agent_instruction=FEATURED_FALLBACK_INSTRUCTION,
                 )
-            results = [self._item_summary(catalog, item, 1) for item in fallback_items]
+            results = [self._item_summary(catalog, item, 1, segment=segment) for item in fallback_items]
             return ToolResult.success(
                 tool,
                 tenant_id,
@@ -434,7 +587,7 @@ class CatalogService:
 
         has_in_stock = any(item.in_stock for _, item in ranked)
         instruction = PRICE_SHOW_INSTRUCTION if has_in_stock else OUT_OF_STOCK_INSTRUCTION
-        results = [self._item_summary(catalog, item, score) for score, item in ranked[:limit]]
+        results = [self._item_summary(catalog, item, score, segment=segment) for score, item in ranked[:limit]]
 
         # Detecta quando múltiplos protocolos empatam no topo e exigem qualificação de idade
         payload_data: dict[str, Any] = {
@@ -478,7 +631,9 @@ class CatalogService:
     @tool_guard("get_realtime_price")
     async def get_realtime_price(self, tenant_id: str, item_code: str, variant: str | None = None) -> ToolResult:
         tool = "get_realtime_price"
-        catalog = self._store.get(tenant_id).catalog
+        tenant_data = self._store.get(tenant_id)
+        catalog = tenant_data.catalog
+        segment = tenant_data.tenant.segment
         item = catalog.get(item_code)
         if item is None:
             return ToolResult(
@@ -494,6 +649,7 @@ class CatalogService:
                 ),
             )
         price, in_stock, variant_name = item.price, item.in_stock, None
+        variant_obj: ItemVariant | None = None
         if variant:
             v = item.variant(variant)
             if v is None:
@@ -515,6 +671,7 @@ class CatalogService:
                     ),
                 )
             price, in_stock, variant_name = v.price, v.in_stock, v.name
+            variant_obj = v
 
         problem = self._price_problem(catalog, price)
         if problem:
@@ -526,11 +683,25 @@ class CatalogService:
                 instruction=NO_PRICE_INSTRUCTION,
                 data={"item_id": item.item_id, "name": item.name},
             )
+        style = effective_card_style(catalog, segment)
+        formatted_card = format_product_card(item, style=style, variant=variant_obj)
+        images = list(variant_obj.images) if (variant_obj and variant_obj.images) else list(item.images)
+        videos = list(variant_obj.videos) if (variant_obj and variant_obj.videos) else list(item.videos)
         payload: dict[str, Any] = {
             "item_id": item.item_id,
             "name": item.name,
             "category": item.category,
             "description": item.description or None,
+            "brand": item.brand,
+            "subtitle": (variant_obj.subtitle if variant_obj and variant_obj.subtitle else None) or item.subtitle,
+            "specs": item.specs or None,
+            "combo_label": (variant_obj.combo_label if variant_obj and variant_obj.combo_label else None)
+            or item.combo_label,
+            "card_style": style,
+            "formatted_card": formatted_card,
+            "images": images or None,
+            "videos": videos or None,
+            "video_wait_seconds": item.video_wait_seconds if videos else None,
             "attributes": item.attributes or None,
             "tags": item.tags or None,
             "variant": variant_name,
@@ -763,12 +934,30 @@ class CatalogService:
         )
         return candidates[: max(1, limit)]
 
-    def _item_summary(self, catalog: CatalogConfig, item: CatalogItem, score: int) -> dict[str, Any]:
+    def _item_summary(
+        self,
+        catalog: CatalogConfig,
+        item: CatalogItem,
+        score: int,
+        *,
+        segment: Segment = Segment.GENERIC,
+    ) -> dict[str, Any]:
+        style = effective_card_style(catalog, segment)
+        formatted_card = format_product_card(item, style=style)
         summary: dict[str, Any] = {
             "item_id": item.item_id,
             "name": item.name,
             "category": item.category,
             "description": item.description or None,
+            "brand": item.brand,
+            "subtitle": item.subtitle,
+            "specs": item.specs or None,
+            "combo_label": item.combo_label,
+            "card_style": style,
+            "formatted_card": formatted_card,
+            "images": item.images or None,
+            "videos": item.videos or None,
+            "video_wait_seconds": item.video_wait_seconds if item.videos else None,
             "featured": item.featured,
             "attributes": item.attributes,
             "tags": item.tags or None,
@@ -793,6 +982,7 @@ __all__ = [
     "DeliveryQueryInput",
     "FEATURED_FALLBACK_INSTRUCTION",
     "PriceQueryInput",
+    "format_product_card",
     "resolve_neighborhood",
     "tokenize",
 ]

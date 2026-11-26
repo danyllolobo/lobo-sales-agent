@@ -53,6 +53,8 @@ from src.core.schemas import (
     LeadStatus,
     MessageBatch,
     MessageType,
+    MediaAttachment,
+    OutgoingMediaPlan,
     OutgoingMessage,
     Provider,
     TERMINAL_LEAD_STATUSES,
@@ -520,6 +522,7 @@ class SalesAgentRunner:
             final_state = await self.graph.ainvoke(initial_state)
             updated_lead: LeadProfile = final_state.get("lead", lead)
             outgoing: OutgoingMessage | None = final_state.get("outgoing_message")
+            media_plan: OutgoingMediaPlan | None = final_state.get("outgoing_media_plan")
             if updated_lead.status in TERMINAL_LEAD_STATUSES:
                 for fu_key in ("followup_count", "last_followup_at", "last_followup_strategy"):
                     updated_lead.attributes.pop(fu_key, None)
@@ -531,14 +534,16 @@ class SalesAgentRunner:
                 if updated_lead.last_interaction_at < outbound_ts:
                     updated_lead.last_interaction_at = outbound_ts
             updated_messages: list[BaseMessage] = final_state.get("messages") or [*history, user_message]
-            await self._conv_store.save(updated_lead, updated_messages)
 
             executed_tools: list[ToolResult] = list(final_state.get("executed_tools") or [])
             if outgoing is not None and not final_state.get("silenced"):
                 reaction_emoji = pick_reaction_emoji(batch.combined_text, executed_tools=executed_tools)
                 if reaction_emoji and gateway is not None:
                     await self._safe_react(gateway, batch, reaction_emoji)
-                await self._dispatch_outgoing(gateway, outgoing)
+                await self._dispatch_outgoing(
+                    gateway, outgoing, media_plan=media_plan, lead=updated_lead
+                )
+            await self._conv_store.save(updated_lead, updated_messages)
 
             latency_ms = (time.perf_counter() - t0) * 1000
             result = TurnResult(
@@ -557,6 +562,7 @@ class SalesAgentRunner:
                 jev_decision=final_state.get("jev_decision"),
                 reply_text=final_state.get("reply_text"),
                 outgoing_message=outgoing,
+                outgoing_media_plan=media_plan,
                 lead=updated_lead,
                 latency_ms=latency_ms,
             )
@@ -706,6 +712,9 @@ class SalesAgentRunner:
         self,
         gateway: WhatsAppGateway | None,
         outgoing: OutgoingMessage,
+        *,
+        media_plan: OutgoingMediaPlan | None = None,
+        lead: LeadProfile | None = None,
     ) -> None:
         if self._pause is not None and outgoing.text:
             await self._pause.register_bot_outbound(
@@ -729,6 +738,89 @@ class SalesAgentRunner:
 
         if gateway is None:
             return
+
+        # Envio ordenado Fase 2: Imagens -> Vídeos -> Pausa de processamento -> Texto/Card
+        if media_plan is not None and (media_plan.images or media_plan.videos):
+            base_url = (getattr(self._settings, "public_base_url", None) or "").strip().rstrip("/")
+            def _full_url(u: str) -> str:
+                return f"{base_url}{u}" if (base_url and u.startswith("/")) else u
+
+            sent_any_media = False
+            images = list(media_plan.images[:5])
+            for idx, img_url in enumerate(images):
+                img_msg = OutgoingMessage(
+                    tenant_id=outgoing.tenant_id,
+                    provider=outgoing.provider,
+                    session_id=outgoing.session_id,
+                    contact_phone=outgoing.contact_phone,
+                    chat_id=outgoing.chat_id,
+                    type=MessageType.IMAGE,
+                    text="",
+                    media=MediaAttachment(url=_full_url(img_url)),
+                    simulate_typing=False,
+                    turn_id=outgoing.turn_id,
+                )
+                try:
+                    img_res = await gateway.deliver(img_msg)
+                    sent_any_media = True
+                    if self._pause is not None and img_res.message_id:
+                        await self._pause.register_bot_outbound(
+                            outgoing.tenant_id,
+                            outgoing.contact_phone,
+                            message_id=img_res.message_id,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Falha não-crítica ao enviar imagem do card (%s) item=%s",
+                        type(exc).__name__,
+                        media_plan.item_id,
+                    )
+                if idx < len(images) - 1:
+                    await asyncio.sleep(0.6)
+
+            sent_videos = 0
+            for vid_url in media_plan.videos[:2]:
+                vid_msg = OutgoingMessage(
+                    tenant_id=outgoing.tenant_id,
+                    provider=outgoing.provider,
+                    session_id=outgoing.session_id,
+                    contact_phone=outgoing.contact_phone,
+                    chat_id=outgoing.chat_id,
+                    type=MessageType.VIDEO,
+                    text="",
+                    media=MediaAttachment(url=_full_url(vid_url)),
+                    simulate_typing=False,
+                    turn_id=outgoing.turn_id,
+                )
+                try:
+                    vid_res = await gateway.deliver(vid_msg)
+                    sent_any_media = True
+                    sent_videos += 1
+                    if self._pause is not None and vid_res.message_id:
+                        await self._pause.register_bot_outbound(
+                            outgoing.tenant_id,
+                            outgoing.contact_phone,
+                            message_id=vid_res.message_id,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Falha não-crítica ao enviar vídeo do card (%s) item=%s",
+                        type(exc).__name__,
+                        media_plan.item_id,
+                    )
+
+            if sent_videos > 0 and media_plan.video_wait_seconds > 0:
+                await asyncio.sleep(media_plan.video_wait_seconds)
+
+            if sent_any_media and lead is not None:
+                prev_ids = [
+                    x.strip()
+                    for x in (lead.attributes.get("_sent_media_item_ids") or "").split(",")
+                    if x.strip()
+                ]
+                if media_plan.item_id not in prev_ids:
+                    prev_ids.append(media_plan.item_id)
+                lead.attributes["_sent_media_item_ids"] = ",".join(prev_ids[-30:])
 
         if len(chunks) <= 1:
             try:

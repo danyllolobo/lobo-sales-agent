@@ -170,6 +170,7 @@ def turn_payload(turn: TurnResult, *, engine: str, batch_size: int) -> dict[str,
         "silence_reason": turn.silence_reason,
         "handoff_reason": turn.handoff_reason,
         "reply_text": turn.reply_text,
+        "media_plan": turn.outgoing_media_plan.model_dump(mode="json") if turn.outgoing_media_plan else None,
         "tools": tools,
         "lead": {
             "name": lead.name,

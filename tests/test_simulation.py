@@ -283,7 +283,8 @@ async def test_e2e_three_rapid_messages_debounced_into_single_turn_with_real_pri
         assert turn.reply_text is not None
         assert "Colchão Molas Ensacadas Prime Casal" in turn.reply_text
         assert "R$ 2.899,00" in turn.reply_text
-        assert "10x de R$ 289,90 sem juros" in turn.reply_text
+        assert "10x de R$ 289,90" in turn.reply_text
+        assert "sem juros" in turn.reply_text
         assert "R$ 2.754,05" in turn.reply_text
         assert "Belém" in turn.reply_text
         assert "Grátis" in turn.reply_text

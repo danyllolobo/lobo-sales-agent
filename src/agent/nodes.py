@@ -55,6 +55,7 @@ from src.core.schemas import (
     LeadProfile,
     LeadStatus,
     MessageBatch,
+    OutgoingMediaPlan,
     OutgoingMessage,
     Provider,
     Segment,
@@ -598,20 +599,22 @@ class DeterministicSalesChatModel(BaseChatModel):
         return raw
 
     @staticmethod
-    def _prompt_tactical_context(sys_text: str) -> tuple[str, int, str | None]:
-        """Extrai `(conduct_mode, name_ask_count, company_name)` do System Prompt."""
+    def _prompt_tactical_context(sys_text: str) -> tuple[str, int, str | None, str | None]:
+        """Extrai `(conduct_mode, name_ask_count, company_name, greeting_role)` do System Prompt."""
         m_cond = re.search(r"(?m)^-\s*modo_conduta_turno:\s*([a-z0-9_]+)", sys_text)
         conduct = m_cond.group(1).strip() if m_cond else "discover_consultative"
         m_cnt = re.search(r"(?:name_ask_count=)(\d+)", sys_text)
         ask_count = int(m_cnt.group(1)) if m_cnt else 0
         m_comp = re.search(r"empresa \*+([^*]+?)\*+", sys_text)
         company = m_comp.group(1).strip() if m_comp else None
-        return conduct, ask_count, company
+        m_role = re.search(r"(?m)^-\s*apresentacao_abertura:\s*(.+)$", sys_text)
+        greeting_role = m_role.group(1).strip() if m_role else None
+        return conduct, ask_count, company, greeting_role
 
     def _plan_tool_calls(self, user_text: str, sys_text: str) -> list[dict[str, Any]]:
         norm = f" {normalize_text(user_text)} "
         calls: list[dict[str, Any]] = []
-        conduct_mode, _, _ = self._prompt_tactical_context(sys_text)
+        conduct_mode, _, _, _ = self._prompt_tactical_context(sys_text)
 
         def add_call(name: str, args: dict[str, Any]) -> None:
             if not self.bound_tool_names or name in self.bound_tool_names:
@@ -634,14 +637,15 @@ class DeterministicSalesChatModel(BaseChatModel):
         # 2. Busca no catálogo (específica ou exploratória/anúncio)
         attrs = extract_lead_attributes(user_text)
         catalog_triggers = (
-            "colchao", "colchoes", "mola", "molas", "ensacada", "ensacadas", "pocket",
-            "espuma", "ortopedico", "casal", "queen", "king", "solteirao", "viuva", "solteiro",
+            "colchao", "colchoes", "mola", "molas", "ensacada", "ensacadas", "ensacda", "pocket", "poket",
+            "espuma", "ortopedico", "ortopedco", "ortopediko", "casal", "queen", "quen", "queem", "quenn",
+            "king", "solteirao", "viuva", "solteiro", "soltero", "souteiro",
             "firme", "mais firme", "macio", "mais macio", "coluna", "cama box", "base box",
             "piscina", "piscinas", "fibra", "aquecedor",
-            "psicoterapia", "terapia", "psicologo", "psicologa",
+            "psicoterapia", "psicoterpia", "terapia", "psicologo", "psicologa",
             "psiquiatria", "psiquiatra", "consulta psiquiatrica", "laudo psiquiatrico",
             "neuropsicologica", "neuropsicologia", "avaliacao psicologica", "psicodiagnostico",
-            "avaliacao", "tdah", "autismo", "laudo", "sessao", "sessoes", "quantas sessoes",
+            "avaliacao", "avalicao", "tdah", "autismo", "laudo", "sessao", "sessoes", "quantas sessoes",
             "protocolo", "devolutiva", "infantil",
             "preco", "precos", "valor", "valores", "quanto custa", "qual o valor", "qual valor",
             "orcamento", "parcela", "parcelado", "parcelamento",
@@ -875,7 +879,7 @@ class DeterministicSalesChatModel(BaseChatModel):
 
     def _discovery_reply(self, user_text: str, sys_text: str) -> str:
         norm = f" {normalize_text(user_text)} "
-        conduct_mode, name_ask_count, company_from_sys = self._prompt_tactical_context(sys_text)
+        conduct_mode, name_ask_count, company_from_sys, greeting_role = self._prompt_tactical_context(sys_text)
 
         # 0. Despedida/desqualificação elegante quando o lead só quer convênio/Unimed ou especialidade não atendida
         if conduct_mode == "graceful_discard_lost" or self._is_not_fit_or_lost_closure(norm):
@@ -928,10 +932,14 @@ class DeterministicSalesChatModel(BaseChatModel):
         # 2. Reconhecimento de Lead Recorrente ("returning_contact=sim") e Fluxo "Nome Primeiro"
         lead_name = self._extract_lead_name_from_sys(sys_text)
 
-        # Turno 1 sem nome confirmado e abertura ampla -> pergunta EXCLUSIVAMENTE 1 pergunta (o nome)
+        # Turno 1 sem nome confirmado e abertura ampla -> 2 balões: boas-vindas + papel + 1 pergunta (nome)
         if conduct_mode == "ask_name_only" and not lead_name and name_ask_count == 0:
-            company = company_from_sys or "nossa equipe"
-            return f"Oi! Tudo bem por aqui 😊 Aqui é da {company}, como posso te chamar?"
+            company = company_from_sys or "nossa empresa"
+            role_line = greeting_role or "Faço parte da equipe de atendimento."
+            return (
+                f"Olá! Seja muito bem-vindo(a) à *{company}*! 😊 {role_line}\n\n"
+                "Como posso te chamar?"
+            )
 
         already_greeted = "ja_cumprimentado_nesta_sessao=sim" in sys_text
         if already_greeted and lead_name and "name_confirmed=sim" in sys_text and len(user_text.split()) <= 5:
@@ -1098,7 +1106,7 @@ class DeterministicSalesChatModel(BaseChatModel):
                     )
 
         norm = f" {normalize_text(user_text)} "
-        conduct_mode, name_ask_count, _ = self._prompt_tactical_context(sys_text)
+        conduct_mode, name_ask_count, company_from_sys, greeting_role = self._prompt_tactical_context(sys_text)
         lead_name = self._extract_lead_name_from_sys(sys_text)
 
         has_ad_context = (
@@ -1130,8 +1138,12 @@ class DeterministicSalesChatModel(BaseChatModel):
                 greeting = f"Oi{f', {lead_name}' if lead_name else ''}! Seja muito bem-vindo(a)! 😊"
         elif is_returning and lead_name:
             greeting = f"Oi, {lead_name}! Que bom falar com você de novo! 😊"
+        elif not lead_name and asking_name_this_turn:
+            company = company_from_sys or "nossa empresa"
+            role_line = greeting_role or "Faço parte da equipe de atendimento."
+            greeting = f"Olá! Seja muito bem-vindo(a) à *{company}*! 😊 {role_line}"
         elif not lead_name:
-            greeting = "Oi, tudo bem por aqui! 😊" if asking_name_this_turn else "Oi! 😊"
+            greeting = "Oi! 😊"
         else:
             greeting = f"Oi, {lead_name}! Tudo bem? 😊"
 
@@ -1330,6 +1342,17 @@ class DeterministicSalesChatModel(BaseChatModel):
                         if m_sess:
                             sessoes_attr = m_sess.group(1).strip()
                     in_stock = top.get("in_stock", True)
+                    formatted_card = top.get("formatted_card")
+                    if in_stock and formatted_card and top.get("price_available"):
+                        parts.append(str(formatted_card))
+                        variants_list = [
+                            v.get("name") for v in (top.get("variants") or []) if v.get("in_stock", True) and v.get("name")
+                        ]
+                        if variants_list:
+                            parts.append(f"Também tem na opção: {', '.join(variants_list)}.")
+                        if top.get("price_note"):
+                            parts.append(f"Obs: {top['price_note']}")
+                        continue
                     details = ", ".join(
                         filter(
                             None,
@@ -2251,7 +2274,8 @@ class AgentNodes:
         # Detecta encerramento/desqualificação ou rejeição explícita (Perdido) e cancela o Follow-up
         jev_conduct = (state.get("jev_decision") or {}).get("conduct_mode")
         closure_status = self._detect_conversation_closure(user_text, final_ai_text)
-        if jev_conduct == "graceful_discard_lost" or closure_status is not None:
+        is_closing = jev_conduct == "graceful_discard_lost" or closure_status is not None
+        if is_closing:
             target_status = closure_status or LeadStatus.CLOSED_LOST
             lead.status = target_status
             lead.add_tag(StandardTag.LOST)
@@ -2261,6 +2285,8 @@ class AgentNodes:
             for fu_k in ("followup_count", "last_followup_at", "last_followup_strategy"):
                 lead.attributes.pop(fu_k, None)
 
+        media_plan = None if is_closing else _build_turn_media_plan(lead, recorded_results, final_ai_text)
+
         return {
             "lead": lead,
             "messages": new_messages,
@@ -2269,6 +2295,7 @@ class AgentNodes:
             "tool_iterations": iterations,
             "human_handoff_requested": False,
             "reply_text": final_ai_text,
+            "outgoing_media_plan": media_plan,
         }
 
     # -------------------------------------------------------------- Nó 3: Handoff Humano
@@ -2358,7 +2385,7 @@ class AgentNodes:
                 turn_id=turn_id,
             )
 
-        return {"outgoing_message": outgoing}
+        return {"outgoing_message": outgoing, "outgoing_media_plan": state.get("outgoing_media_plan")}
 
     # -------------------------------------------------------------- Helpers
     @staticmethod
@@ -2435,6 +2462,72 @@ class AgentNodes:
         if "unexpected" in reason or "tool_failure" in reason or res.status is ToolStatus.ERROR:
             return HandoffReason.TECHNICAL_FAILURE
         return HandoffReason.UNKNOWN_ANSWER
+
+
+def _build_turn_media_plan(
+    lead: LeadProfile,
+    executed_tools: list[ToolResult],
+    final_ai_text: str | None,
+) -> OutgoingMediaPlan | None:
+    """Seleciona mídias (imagens/vídeos) apenas quando o turno apresenta 1–2 itens específicos inéditos em estoque."""
+    if not final_ai_text or not executed_tools:
+        return None
+    norm_reply = normalize_text(final_ai_text)
+    sent_ids = {s.strip() for s in (lead.attributes.get("_sent_media_item_ids") or "").split(",") if s.strip()}
+
+    candidates: list[dict[str, Any]] = []
+    for res in executed_tools:
+        if not res.ok or not isinstance(res.data, dict):
+            continue
+        if res.tool == "get_realtime_price":
+            if res.data.get("in_stock", True):
+                candidates.append(res.data)
+        elif res.tool == "search_catalog":
+            if (
+                res.data.get("disambiguation_needed")
+                or res.data.get("requested_size_unavailable")
+                or res.data.get("featured_fallback")
+            ):
+                continue
+            for item in res.data.get("results") or []:
+                if isinstance(item, dict) and item.get("in_stock", True):
+                    candidates.append(item)
+
+    if not candidates:
+        return None
+
+    with_media = [c for c in candidates if (c.get("images") or c.get("videos")) and c.get("item_id")]
+    if not with_media:
+        return None
+
+    matched = [
+        c
+        for c in with_media
+        if normalize_text(str(c.get("name") or "")) and normalize_text(str(c.get("name") or "")) in norm_reply
+    ]
+    chosen_pool = matched if matched else (with_media if len(candidates) == 1 else [])
+    if not chosen_pool or len(chosen_pool) > 2:
+        return None
+
+    target = chosen_pool[0]
+    item_id = str(target.get("item_id") or "").strip()
+    if not item_id or item_id in sent_ids:
+        return None
+
+    images = [str(u).strip() for u in (target.get("images") or []) if str(u).strip()][:5]
+    videos = [str(u).strip() for u in (target.get("videos") or []) if str(u).strip()][:2]
+    if not images and not videos:
+        return None
+    wait_raw = target.get("video_wait_seconds")
+    wait_secs = float(wait_raw) if wait_raw is not None else 6.0
+    wait_secs = max(0.0, min(20.0, wait_secs))
+    return OutgoingMediaPlan(
+        item_id=item_id,
+        title=str(target.get("name") or ""),
+        images=images,
+        videos=videos,
+        video_wait_seconds=wait_secs,
+    )
 
 
 __all__ = [

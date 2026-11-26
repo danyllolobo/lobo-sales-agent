@@ -642,6 +642,18 @@ class OutgoingMessage(_PhoneMaskedModel):
         )
 
 
+class OutgoingMediaPlan(BaseModel):
+    """Plano ordenado de envio de mídias + card/texto para um único turno."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    item_id: str = Field(min_length=1)
+    title: str = Field(default="")
+    images: list[str] = Field(default_factory=list)
+    videos: list[str] = Field(default_factory=list)
+    video_wait_seconds: float = Field(default=6.0, ge=0.0, le=20.0)
+
+
 # --------------------------------------------------------------------------- #
 # Lote do buffer (debounce)
 # --------------------------------------------------------------------------- #
@@ -847,6 +859,68 @@ def _is_list_paragraph(para: str) -> bool:
     return bool(_LIST_LINE_RE.match(lines[0]))
 
 
+_CARD_TITLE_LINE_RE = re.compile(r"^\*[^*\n]{2,110}\*$")
+_CARD_BODY_LINE_RE = re.compile(
+    r"^(?:[✅☑️✔️❄️👉💵💳🛡️✨•\-]|(?:\*)?(?:À vista|No cartão|Investimento|Parcelamento)\s*:)",
+    re.IGNORECASE,
+)
+_CARD_SUBTITLE_LINE_RE = re.compile(r"^[A-Z0-9À-Ü][^?\n]{1,65}\s*\|\s*[^?\n]{1,65}$|^[A-Za-z0-9À-Ü][^?\n]{1,60}\s*\|\s*[^?\n]{1,60}$")
+
+
+def _is_card_body_para(para: str) -> bool:
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    first = lines[0]
+    if _CARD_BODY_LINE_RE.match(first):
+        return True
+    if len(lines) <= 2 and _CARD_SUBTITLE_LINE_RE.match(first) and not first.endswith("?"):
+        return True
+    return False
+
+
+def _is_formatted_card_block(para: str) -> bool:
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    if len(lines) < 2 or not _CARD_TITLE_LINE_RE.match(lines[0]):
+        return False
+    joined = "\n".join(lines[1:])
+    return any(
+        token in joined
+        for token in ("💵", "💳", "👉", "Investimento:", "Parcelamento:", "✅", "❄️", "• ")
+    )
+
+
+def _is_semantic_block(para: str) -> bool:
+    return _is_list_paragraph(para) or _is_formatted_card_block(para)
+
+
+def _coalesce_formatted_cards(paragraphs: list[str]) -> list[str]:
+    """Une parágrafos pertencentes ao mesmo card visual (retail_showcase / service_clean)."""
+    out: list[str] = []
+    i = 0
+    while i < len(paragraphs):
+        para = paragraphs[i]
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        if lines and _CARD_TITLE_LINE_RE.match(lines[0]) and not lines[0].endswith("?"):
+            # Caso o card inteiro já esteja em blocos seguintes (ou parcialmente no primeiro parágrafo)
+            has_body_inside = any(_CARD_BODY_LINE_RE.match(ln) or _CARD_SUBTITLE_LINE_RE.match(ln) for ln in lines[1:])
+            has_next_body = (i + 1 < len(paragraphs)) and _is_card_body_para(paragraphs[i + 1])
+            if has_body_inside or has_next_body:
+                card_parts = [para]
+                j = i + 1
+                while j < len(paragraphs) and _is_card_body_para(paragraphs[j]):
+                    card_parts.append(paragraphs[j])
+                    j += 1
+                combined = "\n\n".join(card_parts)
+                if _is_formatted_card_block(combined):
+                    out.append(combined)
+                    i = j
+                    continue
+        out.append(para)
+        i += 1
+    return out
+
+
 def _split_long_line_by_words(text: str, max_chars: int) -> list[str]:
     words = text.split()
     if not words:
@@ -890,8 +964,8 @@ def _split_long_block_by_sentences(block: str, max_chars: int) -> list[str]:
 
 
 def _split_paragraph(para: str, max_chars: int) -> list[str]:
-    # Se for um bloco de lista semântica (✅, •, -), NUNCA corta a lista ao meio
-    if _is_list_paragraph(para):
+    # Se for um bloco de lista semântica (✅, •, -) ou card formatado, NUNCA corta ao meio
+    if _is_semantic_block(para):
         return [para]
 
     if len(para) <= max_chars:
@@ -942,11 +1016,16 @@ def split_human_chunks(text: str, max_chars: int = 400, max_chunks: int = 4) -> 
     max_chars = max(80, int(max_chars))
     max_chunks = max(1, int(max_chunks))
 
-    raw_paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
+    raw_paragraphs = _coalesce_formatted_cards(
+        [p.strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
+    )
 
     # 1. Separa cabeçalho introdutório colado na primeira linha de uma lista (ex.: "Destaques:\n• Item 1\n• Item 2")
     expanded_paragraphs: list[str] = []
     for para in raw_paragraphs:
+        if _is_formatted_card_block(para):
+            expanded_paragraphs.append(para)
+            continue
         lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
         first_list_idx = next((i for i, ln in enumerate(lines) if _LIST_LINE_RE.match(ln)), -1)
         if first_list_idx > 0:
@@ -968,18 +1047,18 @@ def split_human_chunks(text: str, max_chars: int = 400, max_chunks: int = 4) -> 
         else:
             grouped_paragraphs.append(para)
 
-    has_semantic_list = any(_is_list_paragraph(p) for p in grouped_paragraphs)
-    if has_semantic_list and len(grouped_paragraphs) > 1:
-        # Agrupa parágrafos adjacentes de não-lista mantendo a sequência exata do texto:
-        # Ex.: [Saudação + Intro] -> [Lista Completa de Produtos] -> [Fechamento Consultivo]
+    has_semantic_block = any(_is_semantic_block(p) for p in grouped_paragraphs)
+    if has_semantic_block and len(grouped_paragraphs) > 1:
+        # Agrupa parágrafos adjacentes não-lista/não-card mantendo a sequência exata do texto:
+        # Ex.: [Saudação + Intro] -> [Card/Lista Completa] -> [Fechamento Consultivo]
         ordered_segments: list[str] = []
         for para in grouped_paragraphs:
             if not ordered_segments:
                 ordered_segments.append(para)
                 continue
-            prev_is_list = _is_list_paragraph(ordered_segments[-1])
-            curr_is_list = _is_list_paragraph(para)
-            if not prev_is_list and not curr_is_list:
+            prev_is_sem = _is_semantic_block(ordered_segments[-1])
+            curr_is_sem = _is_semantic_block(para)
+            if not prev_is_sem and not curr_is_sem:
                 ordered_segments[-1] = f"{ordered_segments[-1]}\n\n{para}"
             else:
                 ordered_segments.append(para)
@@ -998,7 +1077,7 @@ def split_human_chunks(text: str, max_chars: int = 400, max_chunks: int = 4) -> 
         best_idx = -1
         best_len = max_chars + 1
         for i in range(len(chunks) - 1):
-            if _is_list_paragraph(chunks[i]) or _is_list_paragraph(chunks[i + 1]):
+            if _is_semantic_block(chunks[i]) or _is_semantic_block(chunks[i + 1]):
                 continue
             combined_len = len(chunks[i]) + 2 + len(chunks[i + 1])
             if combined_len <= max_chars and combined_len < best_len:
@@ -1158,13 +1237,19 @@ _SUSPICIOUS_NAME_TOKENS: frozenset[str] = frozenset(
         "amanha",
         "king",
         "queen",
+        "quen",
+        "queem",
+        "quenn",
         "casal",
         "solteiro",
+        "soltero",
+        "souteiro",
         "solteirao",
         "viuva",
         "molas",
         "espuma",
         "ortopedico",
+        "ortopedco",
         "fibra",
         "adulto",
         "infantil",
@@ -1332,6 +1417,9 @@ class TenantConfig(BaseModel):
     # Intensidade comercial do SDR/Closer por nicho (ou override manual no painel)
     sales_intensity: SalesIntensity | None = None
 
+    # Papel / apresentação curta no Turno 1 (ex.: "Sou o consultor de atendimento aqui da loja.")
+    agent_greeting_role: str | None = Field(default=None, max_length=200)
+
     # Personalização livre de nicho/categoria e instruções específicas da empresa
     niche_name: str | None = None
     # Camada 3 do System Prompt (DNA exclusivo do cliente)
@@ -1421,3 +1509,30 @@ def effective_sales_intensity(target: Segment | TenantConfig | Any) -> SalesInte
     if seg in _EMPATHETIC_SEGMENTS:
         return "empathetic_careful"
     return "balanced"
+
+
+_CLINIC_GREETING_SEGMENTS: frozenset[Segment] = frozenset({Segment.PSYCHOLOGY, Segment.CLINIC})
+
+
+def effective_greeting_role(target: Segment | TenantConfig | Any) -> str:
+    """Resolve a frase curta de papel da abertura no Turno 1 por cliente ou nicho."""
+    if hasattr(target, "tenant") and isinstance(getattr(target, "tenant"), TenantConfig):
+        target = target.tenant
+    if isinstance(target, TenantConfig):
+        custom = (target.agent_greeting_role or "").strip()
+        if custom:
+            return custom
+        seg = target.segment
+    elif isinstance(target, Segment):
+        seg = target
+    else:
+        try:
+            seg = Segment(str(target))
+        except ValueError:
+            seg = Segment.GENERIC
+
+    if seg in _CLINIC_GREETING_SEGMENTS:
+        return "Faço parte da equipe de acolhimento da clínica."
+    if seg in {Segment.MATTRESS, Segment.RETAIL}:
+        return "Sou o consultor de atendimento aqui da loja."
+    return "Faço parte da equipe de atendimento aqui da empresa."

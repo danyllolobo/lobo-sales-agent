@@ -103,6 +103,8 @@ class Settings(BaseSettings):
 
     # --- Dados dos tenants & handoff ---
     tenant_data_dir: Path = PROJECT_ROOT / "data" / "tenants"
+    media_dir: Path = PROJECT_ROOT / "data" / "media"
+    public_base_url: str | None = None
     allow_demo_data: bool | None = None
     ai_pause_hours: float = Field(default=24.0, gt=0, le=24 * 30)  # IA silenciada após handoff
 
@@ -161,7 +163,7 @@ class Settings(BaseSettings):
             return [p.strip() for p in v.replace(";", ",").split(",") if p.strip()]
         return v
 
-    @field_validator("waha_base_url", "astracalls_base_url", "chatwoot_base_url")
+    @field_validator("waha_base_url", "astracalls_base_url", "chatwoot_base_url", "public_base_url")
     @classmethod
     def _validate_http_url(cls, v: str | None) -> str | None:
         return _normalize_url(v, schemes=("http", "https"))
