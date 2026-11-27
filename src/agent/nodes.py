@@ -314,6 +314,9 @@ def build_tenant_tools(
                 lead.name = effective_name
             lead.status = LeadStatus.VISIT_SCHEDULED
             lead.add_tag(StandardTag.VISIT_SCHEDULED)
+            lead.add_tag(StandardTag.NO_FOLLOWUP)
+            lead.attributes["followup_cancelled"] = "true"
+            lead.attributes["followup_cancelled_reason"] = "visit_scheduled"
         recorded_results.append(res)
         return res.to_llm_payload()
 
@@ -1622,14 +1625,42 @@ _SCHEDULING_SIGNAL_KEYWORDS: tuple[str, ...] = (
 )
 
 
+_SHORT_TIME_SIGNAL_RE = re.compile(
+    r"\b(?:[01]?\d|2[0-3])\s*h(?:\s*[0-5]\d)?\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b",
+    re.IGNORECASE,
+)
+
+
 def _has_scheduling_signal(user_text: str) -> bool:
-    """Retorna True apenas se a mensagem do cliente contiver intenção ou referência a agendamento/visita/datas."""
+    """Retorna True apenas se a mensagem do cliente contiver intenção ou referência a agendamento/visita/datas/horários."""
     if not user_text:
         return False
-    if _ISO_SLOT_RE.search(user_text) or _ISO_DATE_RE.search(user_text):
+    if _ISO_SLOT_RE.search(user_text) or _ISO_DATE_RE.search(user_text) or _SHORT_TIME_SIGNAL_RE.search(user_text):
         return True
     norm = f" {normalize_text(user_text)} "
     return any(k in norm for k in _SCHEDULING_SIGNAL_KEYWORDS)
+
+
+def _last_ai_offered_slots(messages: list[BaseMessage]) -> bool:
+    """Detecta se a última mensagem da IA ofereceu opções de horários livres (para manter `create_booking` habilitado)."""
+    for msg in reversed(messages):
+        if isinstance(msg, AIMessage):
+            txt = normalize_text(_extract_ai_text(msg.content))
+            if not txt:
+                continue
+            return any(
+                k in txt
+                for k in (
+                    "horarios livres",
+                    "horarios disponiveis",
+                    "horario livre",
+                    "qual fica melhor",
+                    "qual horario",
+                    "opcoes de horario",
+                    "te receber com calma",
+                )
+            ) or bool(_SHORT_TIME_SIGNAL_RE.search(txt))
+    return False
 
 
 def _extract_last_user_text(state: AgentState) -> str:
@@ -1983,7 +2014,13 @@ class AgentNodes:
         user_text = _extract_last_user_text(state)
 
         recorded_results: list[ToolResult] = []
-        allow_calendar_tools = stage == ConversationStage.BOOKING or _has_scheduling_signal(user_text)
+        history = list(state.get("messages") or [])
+        prior_history = history[:-1] if history and isinstance(history[-1], HumanMessage) else history
+        allow_calendar_tools = (
+            stage == ConversationStage.BOOKING
+            or _has_scheduling_signal(user_text)
+            or _last_ai_offered_slots(prior_history)
+        )
         bound_tools = build_tenant_tools(
             tenant_id=tenant_id,
             lead=lead,
@@ -1999,8 +2036,6 @@ class AgentNodes:
         effective_llm, active_model_name = self._resolve_effective_llm(tenant)
         lead.attributes["llm_model"] = str(active_model_name)
 
-        history = list(state.get("messages") or [])
-        prior_history = history[:-1] if history and isinstance(history[-1], HumanMessage) else history
         system_prompt = build_system_prompt(
             tenant,
             lead,
@@ -2279,11 +2314,27 @@ class AgentNodes:
             target_status = closure_status or LeadStatus.CLOSED_LOST
             lead.status = target_status
             lead.add_tag(StandardTag.LOST)
+            lead.add_tag(StandardTag.NO_FOLLOWUP)
             lead.attributes["followup_cancelled"] = "true"
             lead.attributes["followup_cancelled_reason"] = target_status.value
             lead.attributes["followup_cancelled_at"] = self._clock().isoformat()
             for fu_k in ("followup_count", "last_followup_at", "last_followup_strategy"):
                 lead.attributes.pop(fu_k, None)
+        else:
+            stop_reason, stop_status = self._detect_followup_stop_reason(user_text, final_ai_text, lead)
+            if stop_reason:
+                if stop_status is LeadStatus.VISIT_SCHEDULED:
+                    lead.status = LeadStatus.VISIT_SCHEDULED
+                    lead.add_tag(StandardTag.VISIT_SCHEDULED)
+                lead.add_tag(StandardTag.NO_FOLLOWUP)
+                lead.attributes["followup_cancelled"] = "true"
+                lead.attributes["followup_cancelled_reason"] = stop_reason
+                lead.attributes["followup_cancelled_at"] = self._clock().isoformat()
+                for fu_k in ("followup_count", "last_followup_at", "last_followup_strategy"):
+                    lead.attributes.pop(fu_k, None)
+
+        if final_ai_text and recorded_results:
+            final_ai_text = _enforce_formatted_cards(final_ai_text, recorded_results)
 
         media_plan = None if is_closing else _build_turn_media_plan(lead, recorded_results, final_ai_text)
 
@@ -2433,6 +2484,97 @@ class AgentNodes:
         return None
 
     @staticmethod
+    def _detect_followup_stop_reason(
+        user_text: str,
+        ai_text: str | None,
+        lead: LeadProfile,
+    ) -> tuple[str | None, LeadStatus | None]:
+        """Detecta desfecho conclusivo (visita confirmada, despedida cordial ou retorno futuro) para cessar follow-up."""
+        norm_u = f" {normalize_text(user_text or '')} "
+        norm_a = f" {normalize_text(ai_text or '')} "
+
+        if lead.status is LeadStatus.VISIT_SCHEDULED or lead.has_tag(StandardTag.VISIT_SCHEDULED):
+            return "visit_scheduled", LeadStatus.VISIT_SCHEDULED
+
+        if any(
+            p in norm_a
+            for p in (
+                "deixei seu nome e o horario",
+                "horario anotado",
+                "anotados aqui pra confirmar",
+                "visita confirmada",
+                "visita agendada",
+                "horario confirmado",
+                "horario reservado",
+                "ta marcado",
+                "esta marcado",
+                "agendamento confirmado",
+                "te espero amanha",
+                "te esperamos amanha",
+            )
+        ):
+            return "visit_scheduled", LeadStatus.VISIT_SCHEDULED
+
+        # Cliente informou retorno futuro / adiamento explícito
+        if any(
+            p in norm_u
+            for p in (
+                "mes que vem",
+                "proximo mes",
+                "retornar mes que vem",
+                "volto mes que vem",
+                "so no final do mes",
+                "depois eu te chamo",
+                "depois eu chamo",
+                "quando decidir eu chamo",
+                "quando decidir te chamo",
+                "mais pra frente eu chamo",
+                "vou deixar pra depois",
+                "deixar mais pra frente",
+                "ano que vem",
+                "semana que vem eu te chamo",
+            )
+        ):
+            return "deferred_by_lead", None
+
+        # Encerramento cordial positivo (lead agradeceu / encerrou e IA se despediu sem deixar pergunta aberta)
+        user_wrapped_up = any(
+            p in norm_u
+            for p in (
+                "so isso",
+                "era so isso",
+                "nao nao",
+                "nao obrigado",
+                "nao obrigada",
+                "obrigado ate",
+                "obrigada ate",
+                "valeu ate",
+                "ate amanha",
+                "tudo certo obrigado",
+                "tudo certo obrigada",
+                "ta otimo obrigado",
+                "ta otimo obrigada",
+            )
+        )
+        ai_farewell = any(
+            p in norm_a
+            for p in (
+                "por nada",
+                "disponha",
+                "ate amanha",
+                "ate la",
+                "e so chamar",
+                "pode chamar aqui",
+                "te espero",
+                "estamos por aqui",
+            )
+        )
+        if user_wrapped_up and ai_farewell and "?" not in (ai_text or ""):
+            return "conversation_concluded", None
+
+        return None, None
+
+    @staticmethod
     def _find_unresolved_human_requirement(results: list[ToolResult]) -> ToolResult | None:
         for res in results:
             if not res.requires_human:
@@ -2464,23 +2606,162 @@ class AgentNodes:
         return HandoffReason.UNKNOWN_ANSWER
 
 
+def _enforce_formatted_cards(
+    final_ai_text: str | None,
+    executed_tools: list[ToolResult],
+) -> str | None:
+    """Preserva o padrão visual de card (`formatted_card`) caso o LLM degrade itens em estoque para prosa simples."""
+    if not final_ai_text or not executed_tools or "r$" not in final_ai_text.lower():
+        return final_ai_text
+
+    candidates_by_norm: dict[str, dict[str, Any]] = {}
+    for res in executed_tools:
+        if not res.ok or not isinstance(res.data, dict):
+            continue
+        if res.tool == "get_realtime_price":
+            if (
+                res.data.get("in_stock", True)
+                and res.data.get("price_available", True)
+                and res.data.get("formatted_card")
+                and res.data.get("card_style") in ("retail_showcase", "service_clean")
+            ):
+                norm_name = normalize_text(str(res.data.get("name") or ""))
+                if norm_name:
+                    candidates_by_norm[norm_name] = res.data
+        elif res.tool == "search_catalog":
+            if (
+                res.data.get("disambiguation_needed")
+                or res.data.get("requested_size_unavailable")
+                or res.data.get("featured_fallback")
+            ):
+                continue
+            for item in res.data.get("results") or []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("in_stock", True)
+                    and item.get("price_available", True)
+                    and item.get("formatted_card")
+                    and item.get("card_style") in ("retail_showcase", "service_clean")
+                ):
+                    norm_name = normalize_text(str(item.get("name") or ""))
+                    if norm_name and norm_name not in candidates_by_norm:
+                        candidates_by_norm[norm_name] = item
+
+    if not candidates_by_norm:
+        return final_ai_text
+
+    from src.core.schemas import _coalesce_formatted_cards, _is_formatted_card_block
+
+    raw_paras = _coalesce_formatted_cards(
+        [p.strip() for p in re.split(r"\n\s*\n+", final_ai_text.strip()) if p.strip()]
+    )
+    if not raw_paras:
+        return final_ai_text
+
+    ordered_candidates = sorted(candidates_by_norm.items(), key=lambda kv: -len(kv[0]))
+    used_cards: set[str] = set()
+    rebuilt: list[str] = []
+    replaced_any = False
+
+    def _matches_item_price(text_block: str, item: dict[str, Any]) -> bool:
+        for key in ("price_formatted", "cash_price_formatted"):
+            val = str(item.get(key) or "").strip()
+            if val and val in text_block:
+                return True
+        return False
+
+    for para in raw_paras:
+        if _is_formatted_card_block(para):
+            norm_para = normalize_text(para)
+            for norm_name, _ in ordered_candidates:
+                if norm_name in norm_para:
+                    used_cards.add(norm_name)
+                    break
+            rebuilt.append(para)
+            continue
+
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        first_clean = re.sub(r"^[\s*•\-–—\d.)✅☑️✔️❄️👉💵💳🛏️✨]+", "", lines[0]).strip().rstrip("*:").strip()
+        norm_first = normalize_text(first_clean)
+
+        # Caso 1: bloco estruturado iniciado pelo título do item (`*Nome do Produto*\n...R$ ...`)
+        matched_item: tuple[str, dict[str, Any]] | None = None
+        if norm_first and ("r$" in para.lower() or len(lines) >= 2):
+            for norm_name, item in ordered_candidates:
+                if norm_name in used_cards:
+                    continue
+                if norm_first == norm_name or (
+                    len(norm_first) >= 6 and (norm_name in norm_first or norm_first in norm_name)
+                ):
+                    if _matches_item_price(para, item):
+                        matched_item = (norm_name, item)
+                        break
+
+        if matched_item is not None:
+            norm_name, item = matched_item
+            used_cards.add(norm_name)
+            replaced_any = True
+            trailing_q = [lines[-1]] if (len(lines) >= 2 and lines[-1].endswith("?")) else []
+            rebuilt.append(str(item["formatted_card"]).strip())
+            rebuilt.extend(trailing_q)
+            continue
+
+        # Caso 2 (varejo `retail_showcase`): prosa citando 1 item específico + preço oficial sem card formatado
+        if "r$" in para.lower():
+            norm_para = normalize_text(para)
+            retail_hits = [
+                (norm_name, item)
+                for norm_name, item in ordered_candidates
+                if norm_name not in used_cards
+                and item.get("card_style") == "retail_showcase"
+                and norm_name in norm_para
+                and _matches_item_price(para, item)
+            ]
+            if len(retail_hits) == 1:
+                norm_name, item = retail_hits[0]
+                used_cards.add(norm_name)
+                replaced_any = True
+                has_delivery_info = any(
+                    tok in norm_para
+                    for tok in ("dias uteis", "dia util", "frete", "entrega gratis", "taxa de entrega", "prazo")
+                )
+                if has_delivery_info:
+                    rebuilt.append(str(item["formatted_card"]).strip())
+                    rebuilt.append(para)
+                else:
+                    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", para.strip()) if s.strip()]
+                    questions = [s for s in sentences if s.endswith("?")]
+                    rebuilt.append(str(item["formatted_card"]).strip())
+                    if questions:
+                        rebuilt.append(" ".join(questions))
+                continue
+
+        rebuilt.append(para)
+
+    if not replaced_any:
+        return final_ai_text
+    return "\n\n".join(rebuilt)
+
+
 def _build_turn_media_plan(
     lead: LeadProfile,
     executed_tools: list[ToolResult],
     final_ai_text: str | None,
 ) -> OutgoingMediaPlan | None:
-    """Seleciona mídias (imagens/vídeos) apenas quando o turno apresenta 1–2 itens específicos inéditos em estoque."""
+    """Seleciona mídias (imagens/vídeos) apenas quando o turno apresenta EXATAMENTE 1 item específico em estoque."""
     if not final_ai_text or not executed_tools:
         return None
     norm_reply = normalize_text(final_ai_text)
     sent_ids = {s.strip() for s in (lead.attributes.get("_sent_media_item_ids") or "").split(",") if s.strip()}
 
+    has_direct_price_tool = False
     candidates: list[dict[str, Any]] = []
     for res in executed_tools:
         if not res.ok or not isinstance(res.data, dict):
             continue
         if res.tool == "get_realtime_price":
             if res.data.get("in_stock", True):
+                has_direct_price_tool = True
                 candidates.append(res.data)
         elif res.tool == "search_catalog":
             if (
@@ -2496,7 +2777,27 @@ def _build_turn_media_plan(
     if not candidates:
         return None
 
-    with_media = [c for c in candidates if (c.get("images") or c.get("videos")) and c.get("item_id")]
+    # Nunca envia mídia em turnos de explicação conceitual sem preço/card apresentado
+    if not has_direct_price_tool and "r$" not in final_ai_text.lower():
+        return None
+
+    # Deduplica candidatos por item_id e verifica quantos produtos DISTINTOS o texto realmente está apresentando
+    distinct_by_id: dict[str, dict[str, Any]] = {}
+    for c in candidates:
+        cid = str(c.get("item_id") or "").strip()
+        if cid and cid not in distinct_by_id:
+            distinct_by_id[cid] = c
+
+    mentioned_distinct = [
+        c
+        for c in distinct_by_id.values()
+        if normalize_text(str(c.get("name") or "")) and normalize_text(str(c.get("name") or "")) in norm_reply
+    ]
+    # Se a resposta está comparando/listando 2 ou mais modelos diferentes, não dispara fotos de apenas 1 deles
+    if len(mentioned_distinct) >= 2:
+        return None
+
+    with_media = [c for c in distinct_by_id.values() if (c.get("images") or c.get("videos")) and c.get("item_id")]
     if not with_media:
         return None
 
@@ -2505,8 +2806,8 @@ def _build_turn_media_plan(
         for c in with_media
         if normalize_text(str(c.get("name") or "")) and normalize_text(str(c.get("name") or "")) in norm_reply
     ]
-    chosen_pool = matched if matched else (with_media if len(candidates) == 1 else [])
-    if not chosen_pool or len(chosen_pool) > 2:
+    chosen_pool = matched if matched else (with_media if len(distinct_by_id) == 1 else [])
+    if len(chosen_pool) != 1:
         return None
 
     target = chosen_pool[0]

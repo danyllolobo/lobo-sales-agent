@@ -144,7 +144,7 @@ class AstraCallsGateway(WhatsAppGateway):
 
         push_name = (data.get("pushName") or "").strip() or None
         ad_metadata = self._extract_ad_metadata(data, raw)
-        quoted_id, quoted_text = self._extract_quoted(data, raw)
+        quoted_id, quoted_text, quoted_type = self._extract_quoted(data, raw)
         try:
             message = IncomingMessage(
                 message_id=msg_id,
@@ -160,6 +160,7 @@ class AstraCallsGateway(WhatsAppGateway):
                 location=location,
                 quoted_message_id=quoted_id,
                 quoted_text=quoted_text,
+                quoted_type=quoted_type,
                 ad_metadata=ad_metadata,
                 ad_referral=dict(ad_metadata) if ad_metadata else None,
                 from_me=from_me,
@@ -217,8 +218,8 @@ class AstraCallsGateway(WhatsAppGateway):
         return merged
 
     @staticmethod
-    def _extract_quoted(data: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[str | None, str | None]:
-        """Extrai o ID e o texto da mensagem citada em payloads AstraCalls / whatsmeow."""
+    def _extract_quoted(data: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
+        """Extrai `(quoted_id, quoted_text, quoted_type)` da mensagem citada em payloads AstraCalls / whatsmeow."""
         ctx_candidates = (
             data.get("contextInfo"),
             raw.get("contextInfo"),
@@ -257,7 +258,20 @@ class AstraCallsGateway(WhatsAppGateway):
             (str(c).strip() for c in text_candidates if isinstance(c, str) and c.strip()),
             None,
         )
-        return quoted_id, quoted_text
+
+        quoted_type: str | None = None
+        if quoted_msg.get("imageMessage"):
+            quoted_type = "image"
+        elif quoted_msg.get("videoMessage") or quoted_msg.get("ptvMessage"):
+            quoted_type = "video"
+        elif quoted_msg.get("audioMessage"):
+            quoted_type = "audio"
+        elif quoted_msg.get("documentMessage") or quoted_msg.get("documentWithCaptionMessage"):
+            quoted_type = "document"
+        elif quoted_text:
+            quoted_type = "text"
+
+        return quoted_id, quoted_text, quoted_type
 
     @staticmethod
     def _media_from_raw(raw: Mapping[str, Any], type_str: str, msg_id: str, caption: str | None) -> MediaAttachment:

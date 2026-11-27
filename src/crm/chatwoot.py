@@ -14,6 +14,8 @@ Endpoints (prefixo `/api/v1/accounts/{account_id}`; header `api_access_token`):
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 from typing import Any, ClassVar
 
@@ -24,11 +26,21 @@ from src.core.exceptions import CRMError
 from src.core.schemas import CRMProvider, LeadProfile, StandardTag, validate_human_name
 from src.crm.base import CRMConnector
 
+logger = logging.getLogger("lobo.crm.chatwoot")
 _DIGITS = re.compile(r"\D")
 
 
 def _payload(resp: Any) -> Any:
     return resp.get("payload", resp) if isinstance(resp, dict) else resp
+
+
+def _kanban_data(resp: Any) -> Any:
+    if isinstance(resp, dict):
+        if "data" in resp:
+            return resp["data"]
+        if "payload" in resp:
+            return resp["payload"]
+    return resp
 
 
 class ChatwootConnector(CRMConnector):
@@ -46,6 +58,13 @@ class ChatwootConnector(CRMConnector):
         bot_agent_ids: list[int] | None = None,
         assignee_means_human: bool = True,
         create_missing: bool = True,
+        kanban_enabled: bool = False,
+        kanban_funnel_id: int | None = None,
+        kanban_stage_map: dict[str, int] | None = None,
+        nurturing_sequence_id: int | None = None,
+        sync_items_to_card: bool = True,
+        create_closer_task_on_handoff: bool = True,
+        allow_crm_in_sandbox: bool = False,
         timeout: float = 15.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -58,6 +77,15 @@ class ChatwootConnector(CRMConnector):
         self.bot_agent_ids = set(bot_agent_ids or [])
         self.assignee_means_human = assignee_means_human
         self.create_missing = create_missing
+        self.kanban_enabled = bool(kanban_enabled)
+        self.kanban_funnel_id = kanban_funnel_id
+        self.kanban_stage_map: dict[str, int] = {
+            str(k): int(v) for k, v in (kanban_stage_map or {}).items() if v is not None and int(v) >= 1
+        }
+        self.nurturing_sequence_id = nurturing_sequence_id
+        self.sync_items_to_card = bool(sync_items_to_card)
+        self.create_closer_task_on_handoff = bool(create_closer_task_on_handoff)
+        self.allow_crm_in_sandbox = bool(allow_crm_in_sandbox)
 
     def _headers(self) -> dict[str, str]:
         return {"api_access_token": self._token}
@@ -194,4 +222,287 @@ class ChatwootConnector(CRMConnector):
                 self._p(f"/conversations/{conv}/assignments"),
                 lead=lead,
                 json={"assignee_id": self.handoff_assignee_id},
+            )
+
+    # ------------------------------------------------------------------ #
+    # AstraChat Kanban REST API v2.0.0 (100% opt-in por tenant)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _is_sandbox_lead(lead: LeadProfile) -> bool:
+        return bool(
+            lead.is_sandbox
+            or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
+        )
+
+    def _can_write_kanban(self, lead: LeadProfile) -> bool:
+        if not self.kanban_enabled:
+            return False
+        if self._is_sandbox_lead(lead) and not self.allow_crm_in_sandbox:
+            return False
+        return True
+
+    async def list_kanban_funnels(self) -> list[dict[str, Any]]:
+        """Lista funis e etapas configurados na conta AstraChat (`GET /kanban/funnels`)."""
+        resp = await self._request("GET", self._p("/kanban/funnels"))
+        data = _kanban_data(resp)
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict) and isinstance(data.get("funnels"), list):
+            return [item for item in data["funnels"] if isinstance(item, dict)]
+        return []
+
+    async def list_kanban_sequences(self) -> list[dict[str, Any]]:
+        """Lista sequências de nutrição/automação da conta AstraChat (`GET /kanban/sequences`)."""
+        resp = await self._request("GET", self._p("/kanban/sequences"))
+        data = _kanban_data(resp)
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict) and isinstance(data.get("sequences"), list):
+            return [item for item in data["sequences"] if isinstance(item, dict)]
+        return []
+
+    async def get_card_for_conversation(self, conversation_id: str | int) -> dict[str, Any] | None:
+        """Localiza o card vinculado a uma conversa (`GET /kanban/cards/for_conversation`)."""
+        try:
+            resp = await self._request(
+                "GET",
+                self._p("/kanban/cards/for_conversation"),
+                params={"conversation_id": str(conversation_id)},
+            )
+        except CRMError as exc:
+            if exc.context.get("status_code") == 404:
+                return None
+            raise
+        if isinstance(resp, dict) and "data" in resp:
+            return resp["data"] if isinstance(resp["data"], dict) else None
+        if isinstance(resp, dict) and resp.get("id") is not None:
+            return resp
+        return None
+
+    async def ensure_kanban_card(self, lead: LeadProfile, *, stage_key: str = "new_lead") -> str | None:
+        """Localiza ou cria o card Kanban da conversa do lead (respeitando `kanban_enabled` e Sandbox)."""
+        if not self._can_write_kanban(lead):
+            return None
+        cached_id = (lead.attributes.get("crm_kanban_card_id") or "").strip()
+        if cached_id:
+            return cached_id
+
+        try:
+            conv_id = await self.ensure_conversation(lead)
+            existing = await self.get_card_for_conversation(conv_id)
+            if existing and existing.get("id") is not None:
+                card_id = str(existing["id"])
+                lead.attributes["crm_kanban_card_id"] = card_id
+                existing_stage = existing.get("stage_id")
+                if existing_stage is not None:
+                    for k, sid in self.kanban_stage_map.items():
+                        if int(sid) == int(existing_stage):
+                            lead.attributes["_crm_kanban_stage_key"] = k
+                            break
+                return card_id
+
+            target_stage_id = (
+                self.kanban_stage_map.get(stage_key)
+                or self.kanban_stage_map.get("new_lead")
+                or next(iter(self.kanban_stage_map.values()), None)
+            )
+            if target_stage_id is None:
+                return None
+
+            contact_id = await self.ensure_contact(lead)
+            body: dict[str, Any] = {
+                "stage_id": int(target_stage_id),
+                "conversation_id": int(conv_id) if str(conv_id).isdigit() else conv_id,
+                "contact_id": int(contact_id) if str(contact_id).isdigit() else contact_id,
+            }
+            if lead.name:
+                body["custom_name"] = lead.name
+
+            created = _kanban_data(await self._request("POST", self._p("/kanban/cards"), lead=lead, json=body))
+            card_obj = created if isinstance(created, dict) else {}
+            if card_obj.get("id") is None:
+                return None
+            card_id = str(card_obj["id"])
+            lead.attributes["crm_kanban_card_id"] = card_id
+            if self.kanban_stage_map.get(stage_key) == target_stage_id:
+                lead.attributes["_crm_kanban_stage_key"] = stage_key
+            if lead.name:
+                lead.attributes["_crm_kanban_card_name"] = lead.name
+            return card_id
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "AstraChat Kanban ensure_kanban_card falhou (%s) %s",
+                type(exc).__name__,
+                lead.log_context(),
+            )
+            return None
+
+    async def sync_lead_kanban_stage(
+        self,
+        lead: LeadProfile,
+        stage_key: str,
+        *,
+        lead_status: str | None = None,
+        close_reason: str | None = None,
+    ) -> bool:
+        """Move o card do lead para `stage_key` (se mapeado) e sincroniza `custom_name` / `lead_status`."""
+        if not self._can_write_kanban(lead):
+            return False
+        target_stage_id = self.kanban_stage_map.get(stage_key)
+        if target_stage_id is None:
+            return False
+
+        try:
+            card_id = await self.ensure_kanban_card(lead, stage_key=stage_key)
+            if not card_id:
+                return False
+
+            if lead.attributes.get("_crm_kanban_stage_key") != stage_key:
+                await self._request(
+                    "PATCH",
+                    self._p(f"/kanban/cards/{card_id}/move"),
+                    lead=lead,
+                    json={"stage_id": int(target_stage_id)},
+                )
+                lead.attributes["_crm_kanban_stage_key"] = stage_key
+
+            patch: dict[str, Any] = {}
+            if lead.name and lead.attributes.get("_crm_kanban_card_name") != lead.name:
+                patch["custom_name"] = lead.name
+            if lead_status in ("open", "won", "lost") and lead.attributes.get("_crm_kanban_lead_status") != lead_status:
+                patch["lead_status"] = lead_status
+            if close_reason and lead.attributes.get("_crm_kanban_close_reason") != close_reason:
+                patch["close_reason"] = close_reason[:240]
+
+            if patch:
+                await self._request(
+                    "PATCH",
+                    self._p(f"/kanban/cards/{card_id}"),
+                    lead=lead,
+                    json=patch,
+                )
+                if "custom_name" in patch:
+                    lead.attributes["_crm_kanban_card_name"] = str(patch["custom_name"])
+                if "lead_status" in patch:
+                    lead.attributes["_crm_kanban_lead_status"] = str(patch["lead_status"])
+                if "close_reason" in patch:
+                    lead.attributes["_crm_kanban_close_reason"] = str(patch["close_reason"])
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "AstraChat Kanban sync_lead_kanban_stage(%s) falhou (%s) %s",
+                stage_key,
+                type(exc).__name__,
+                lead.log_context(),
+            )
+            return False
+
+    async def add_card_item(
+        self,
+        lead: LeadProfile,
+        *,
+        title: str,
+        value_cents: int,
+        quantity: int = 1,
+    ) -> None:
+        """Anexa item de interesse com valor em centavos ao card, com deduplicação por título."""
+        if not self._can_write_kanban(lead) or not self.sync_items_to_card:
+            return
+        clean_title = (title or "").strip()[:160]
+        if not clean_title or int(value_cents) < 0:
+            return
+        norm_title = re.sub(r"\s+", " ", clean_title.lower())
+        try:
+            raw_items = lead.attributes.get("_crm_kanban_items")
+            existing_items: list[str] = json.loads(raw_items) if raw_items else []
+            if not isinstance(existing_items, list):
+                existing_items = []
+        except Exception:  # noqa: BLE001
+            existing_items = []
+        if norm_title in existing_items:
+            return
+
+        try:
+            card_id = await self.ensure_kanban_card(lead, stage_key="qualifying")
+            if not card_id:
+                return
+            await self._request(
+                "POST",
+                self._p(f"/kanban/cards/{card_id}/items"),
+                lead=lead,
+                json={
+                    "title": clean_title,
+                    "value": int(value_cents),
+                    "quantity": max(1, int(quantity)),
+                },
+            )
+            existing_items.append(norm_title)
+            lead.attributes["_crm_kanban_items"] = json.dumps(existing_items[-30:], ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "AstraChat Kanban add_card_item falhou (%s) %s",
+                type(exc).__name__,
+                lead.log_context(),
+            )
+
+    async def create_card_task(
+        self,
+        lead: LeadProfile,
+        *,
+        title: str,
+        description: str = "",
+    ) -> None:
+        """Cria tarefa para o vendedor/closer humano no card Kanban."""
+        if not self._can_write_kanban(lead) or not self.create_closer_task_on_handoff:
+            return
+        clean_title = (title or "Follow-up comercial").strip()[:160]
+        clean_desc = (description or "").strip()[:1000]
+        try:
+            card_id = await self.ensure_kanban_card(lead, stage_key="hot_closer")
+            if not card_id:
+                return
+            await self._request(
+                "POST",
+                self._p(f"/kanban/cards/{card_id}/tasks"),
+                lead=lead,
+                json={"title": clean_title, "description": clean_desc},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "AstraChat Kanban create_card_task falhou (%s) %s",
+                type(exc).__name__,
+                lead.log_context(),
+            )
+
+    async def enroll_in_sequence(self, lead: LeadProfile, sequence_id: int) -> None:
+        """Inscreve o card do lead em uma sequência de nutrição AstraChat (com deduplicação)."""
+        if not self._can_write_kanban(lead) or int(sequence_id) < 1:
+            return
+        seq_int = int(sequence_id)
+        try:
+            raw_seqs = lead.attributes.get("_crm_kanban_sequences")
+            enrolled: list[int] = [int(x) for x in (json.loads(raw_seqs) if raw_seqs else [])]
+        except Exception:  # noqa: BLE001
+            enrolled = []
+        if seq_int in enrolled:
+            return
+
+        try:
+            card_id = await self.ensure_kanban_card(lead, stage_key="nurturing")
+            if not card_id:
+                return
+            await self._request(
+                "POST",
+                self._p(f"/kanban/sequences/{seq_int}/enroll"),
+                lead=lead,
+                json={"card_id": int(card_id) if str(card_id).isdigit() else card_id},
+            )
+            enrolled.append(seq_int)
+            lead.attributes["_crm_kanban_sequences"] = json.dumps(enrolled[-20:])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "AstraChat Kanban enroll_in_sequence(%s) falhou (%s) %s",
+                seq_int,
+                type(exc).__name__,
+                lead.log_context(),
             )

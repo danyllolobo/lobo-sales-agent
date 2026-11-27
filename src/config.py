@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     # --- CRMs ---
     chatwoot_base_url: str | None = None
     chatwoot_api_token: SecretStr | None = None
+    astrachat_platform_token: SecretStr | None = None
 
     ghl_vizzu_api_token: SecretStr | None = None
     ghl_vizzu_location_id: str | None = None
@@ -143,6 +144,7 @@ class Settings(BaseSettings):
         "astracalls_api_key",
         "astracalls_webhook_secret",
         "chatwoot_api_token",
+        "astrachat_platform_token",
         "ghl_vizzu_api_token",
         "admin_token",
         "admin_password",
@@ -205,6 +207,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def is_test(self) -> bool:
+        return self.environment == "test"
 
     @property
     def geo_enabled(self) -> bool:

@@ -10,7 +10,7 @@
     "timezone": "America/Belem",
     "debounce_silence_seconds": 4.0,
     "debounce_max_window_seconds": 10.0,
-    "custom_instructions": "- Você atende pelo comercial da LoboAds Marketing Digital, trabalhando com Tráfego Pago e Agentes de IA Comerciais.\n- Se o lead abrir a conversa sem perguntar preço diretamente, acolha de forma direta e faça UMA pergunta sobre o segmento da empresa e o principal objetivo comercial.\n- Consulte sempre `search_catalog` e `get_realtime_price` como fonte oficial de planos, escopo e valores.\n- Quando o lead tiver fit e quiser avançar, convide para a reunião de diagnóstico (`check_available_slots`)."
+    "custom_instructions": "- Você atende pelo comercial da LoboAds Marketing Digital, trabalhando com Tráfego Pago e Agentes de IA Comerciais. No 1º turno sem nome confirmado, apresente-se em 2 balões pedindo apenas o nome.\n- Se o lead (com nome confirmado) abrir a conversa sem perguntar preço diretamente, acolha de forma direta e faça UMA pergunta sobre o segmento da empresa e o principal objetivo comercial.\n- Consulte sempre `search_catalog` e `get_realtime_price` como fonte oficial de planos, escopo e valores.\n- Quando o lead tiver fit e quiser avançar, convide para a reunião de diagnóstico (`check_available_slots`)."
   },
   "business_info": {
     "hours": "Segunda a sexta, das 9h às 18h (atendimento online para todo o Brasil).",

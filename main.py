@@ -229,6 +229,7 @@ def create_app(
             conversation_store=conv_store,
             pause_registry=pause_registry,
             gateway_resolver=lambda p: get_gateway_for(app, p),
+            crm_resolver=crm_resolver,
             buffer=buffer,
             llm=llm,
             settings=settings,

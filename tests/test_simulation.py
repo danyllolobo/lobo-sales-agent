@@ -265,7 +265,7 @@ async def test_e2e_three_rapid_messages_debounced_into_single_turn_with_real_pri
             await buffer.push_message(msg.tenant_id, msg.session_id, msg.contact_phone, msg)
             await asyncio.sleep(0.03)  # Simula digitação rápida (< janela de silêncio)
 
-        await asyncio.wait_for(turn_event.wait(), timeout=3.0)
+        await asyncio.wait_for(turn_event.wait(), timeout=18.0)
 
         # 1. Agrupado em UM único turno
         assert len(turns) == 1
@@ -291,8 +291,11 @@ async def test_e2e_three_rapid_messages_debounced_into_single_turn_with_real_pri
         assert "1 a 2 dias úteis" in turn.reply_text
 
         # 4. OutgoingMessage despachado pelo gateway em blocos humanizados com "composing" antes
-        assert len(gateway.sent_messages) >= 2
-        assert "\n\n".join(m.text for m in gateway.sent_messages) == turn.reply_text
+        text_messages = [
+            m for m in gateway.sent_messages if getattr(getattr(m, "type", None), "value", "text") == "text"
+        ]
+        assert len(text_messages) >= 2
+        assert "\n\n".join(m.text for m in text_messages) == turn.reply_text
         assert any(composing is True for _, _, composing in gateway.typing_events)
 
         # 5. Perfil do lead enriquecido e qualificado

@@ -409,16 +409,17 @@ async def test_runner_marks_seen_waits_reading_delay_and_dispatches_split_chunks
         # 3. Em seguida, set_typing(True) antes da inferência
         assert gateway.events[1] == ("typing", True)
 
-        # 4. Resposta longa foi dividida em múltiplos blocos (2 a 4 partes)
-        assert 2 <= len(gateway.sent_messages) <= 4
-        assert "\n\n".join(m.text for m in gateway.sent_messages) == turn.reply_text
+        # 4. Resposta longa foi dividida em múltiplos blocos de texto (2 a 4 partes)
+        text_messages = [m for m in gateway.sent_messages if m.type is MessageType.TEXT]
+        assert 2 <= len(text_messages) <= 4
+        assert "\n\n".join(m.text for m in text_messages) == turn.reply_text
 
-        # Cada bloco recebe simulação de digitação proporcional (1.5s a 2.5s)
-        assert all(m.simulate_typing is True for m in gateway.sent_messages)
-        assert all(1.5 <= m.typing_seconds <= 2.5 for m in gateway.sent_messages)
+        # Cada bloco de texto recebe simulação de digitação proporcional (1.5s a 2.5s)
+        assert all(m.simulate_typing is True for m in text_messages)
+        assert all(1.5 <= m.typing_seconds <= 2.5 for m in text_messages)
 
-        # 5. Todos os blocos estão registrados no anti-eco para não pausar a IA
-        for sent in gateway.sent_messages:
+        # 5. Todos os blocos de texto estão registrados no anti-eco para não pausar a IA
+        for sent in text_messages:
             assert (
                 await pause_registry.is_bot_outbound(
                     "companhia-dos-sonhos", "5591988887777", text=sent.text

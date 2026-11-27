@@ -24,7 +24,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -305,6 +305,18 @@ class CalendarConfig(_Strict):
 # --------------------------------------------------------------------------- #
 # CRM (sem segredos)
 # --------------------------------------------------------------------------- #
+KANBAN_STAGE_KEYS: tuple[str, ...] = (
+    "new_lead",
+    "qualifying",
+    "hot_closer",
+    "visit_scheduled",
+    "followup",
+    "nurturing",
+    "lost",
+    "won",
+)
+
+
 class ChatwootTenantConfig(_Strict):
     account_id: int = Field(ge=1)
     inbox_id: int | None = Field(default=None, ge=1)
@@ -315,6 +327,36 @@ class ChatwootTenantConfig(_Strict):
     # auto-atribuição (senão a IA nunca responde); a tag `atendimento_humano` sempre pausa.
     assignee_means_human: bool = True
     create_missing: bool = True
+    # --- Integração Nativa AstraChat Kanban REST API (100% opt-in por tenant) ---
+    kanban_enabled: bool = False
+    kanban_funnel_id: int | None = Field(default=None, ge=1)
+    kanban_stage_map: dict[str, int] = Field(default_factory=dict)
+    nurturing_sequence_id: int | None = Field(default=None, ge=1)
+    sync_items_to_card: bool = True
+    create_closer_task_on_handoff: bool = True
+    # Permite sincronizar CRM/Kanban mesmo quando a sessão está em Modo Sandbox (use apenas em contas de teste!)
+    allow_crm_in_sandbox: bool = False
+
+    @field_validator("kanban_stage_map", mode="before")
+    @classmethod
+    def _clean_kanban_stage_map(cls, value: Any) -> dict[str, int]:
+        if value is None or value == "":
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("kanban_stage_map deve ser um dicionário")
+        cleaned: dict[str, int] = {}
+        allowed = set(KANBAN_STAGE_KEYS)
+        for raw_k, raw_v in value.items():
+            key = str(raw_k).strip()
+            if key not in allowed:
+                raise ValueError(f"chave inválida em kanban_stage_map: {key!r}")
+            if raw_v is None or str(raw_v).strip() == "":
+                continue
+            stage_id = int(raw_v)
+            if stage_id < 1:
+                raise ValueError(f"stage_id inválido para '{key}': {stage_id}")
+            cleaned[key] = stage_id
+        return cleaned
 
 
 class GHLTenantConfig(_Strict):

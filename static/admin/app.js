@@ -145,6 +145,7 @@
     draft: null,
     promptState: null,
     fuBoard: null,
+    kanbanDiscover: {},
     fuFilter: { view: "both", q: "", step: "all", state: "all", sort: "next_exec", page: 1, pageSize: 10 },
     showServiceDelivery: false,
     routeTenantId: null,
@@ -176,11 +177,11 @@
   }
 
   function md(text) {
-    // Escapa primeiro; só então aplica um markdown mínimo (negrito, itálico, código, quebras).
+    // Escapa primeiro; só então aplica um markdown mínimo (negrito estilo WhatsApp/Markdown, código, quebras).
     return esc(text)
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/`([^`]+?)`/g, "<code>$1</code>")
-      .replace(/(^|[\s(])\*(?!\s)(.+?)\*(?=[\s).,!?]|$)/g, "$1<em>$2</em>")
+      .replace(/(^|[\s(])\*(?!\s)(.+?)\*(?=[\s).,!?:]|$)/g, "$1<strong>$2</strong>")
       .replace(/\n/g, "<br>");
   }
 
@@ -1144,7 +1145,16 @@
         const startIdx = (flt.page - 1) * flt.pageSize;
         const pageLeads = filteredLeads.slice(startIdx, startIdx + flt.pageSize);
 
+        const sched = S.fuBoard?.scheduler || null;
+        const schedWarnHtml = sched?.last_error
+          ? `<div class="notice notice-warn" style="margin-bottom:12px">${ico("x-circle")}<div><strong>Erro na última varredura automática do Follow-up:</strong> <code>${esc(sched.last_error)}</code></div></div>`
+          : "";
+        const schedInfoHtml = sched?.last_run_at
+          ? `<span class="chip ${sched.running ? "chip-ok" : ""}">Última varredura: ${esc(relTime(sched.last_run_at))} · enviados: ${esc(sched.total_sent ?? 0)}</span>`
+          : "";
+
         const kpiHtml = `
+      ${schedWarnHtml}
       <div class="fu-kpi-grid" aria-label="Resumo operacional de Follow-up">
         <div class="fu-kpi-card"><span class="fu-kpi-label">Total na régua</span><strong class="fu-kpi-num">${esc(sum.total_leads)}</strong><small class="muted">contatos monitorados</small></div>
         <div class="fu-kpi-card kpi-wait"><span class="fu-kpi-label">Aguardando toque</span><strong class="fu-kpi-num">${esc(sum.waiting_count)}</strong><small class="muted">próximo disparo agendado</small></div>
@@ -1186,6 +1196,7 @@
           <option value="name" ${flt.sort === "name" ? "selected" : ""}>Ordenar: Nome</option>
         </select>
         <button type="button" class="btn btn-sm btn-ghost" data-act="refresh-fu-board">${ico("refresh")}Atualizar</button>
+        ${schedInfoHtml}
       </div>`;
 
         const kanbanHtml = (flt.view === "both" || flt.view === "kanban") ? `
@@ -1442,6 +1453,71 @@
           return;
         }
         const t = d.tenant;
+        const cw = d.crm?.chatwoot || {};
+        const kbCache = S.kanbanDiscover[t.tenant_id] || null;
+        const kbFunnels = Array.isArray(kbCache?.funnels) ? kbCache.funnels : [];
+        const kbSeqs = Array.isArray(kbCache?.sequences) ? kbCache.sequences : [];
+        const activeFunnel = kbFunnels.find((f) => Number(f.id) === Number(cw.kanban_funnel_id)) || kbFunnels[0] || null;
+        const funnelStages = Array.isArray(activeFunnel?.stages) ? activeFunnel.stages : [];
+        const stageMap = cw.kanban_stage_map || {};
+        const kbStageDefs = [
+          ["new_lead", "Novo Lead"],
+          ["qualifying", "Qualificação"],
+          ["hot_closer", "Pronto pro Closer"],
+          ["visit_scheduled", "Visita Agendada"],
+          ["followup", "Follow-up"],
+          ["nurturing", "Nutrição"],
+          ["lost", "Perdido"],
+          ["won", "Ganho (opcional)"],
+        ];
+        const kbFunnelCtrl = kbFunnels.length
+          ? `<select data-act="kanban-funnel" data-path="crm.chatwoot.kanban_funnel_id" data-type="int?">
+              <option value="">— Selecione um funil —</option>
+              ${kbFunnels.map((f) => `<option value="${esc(f.id)}" ${Number(cw.kanban_funnel_id) === Number(f.id) ? "selected" : ""}>${esc(f.name || `Funil #${f.id}`)} (${(f.stages || []).length} etapas)</option>`).join("")}
+            </select>`
+          : inp("crm.chatwoot.kanban_funnel_id", "int?", 'type="number" min="1" placeholder="Clique em Carregar Funis"');
+        const kbSeqCtrl = kbSeqs.length
+          ? `<select data-path="crm.chatwoot.nurturing_sequence_id" data-type="int?">
+              <option value="">— Nenhuma sequência —</option>
+              ${kbSeqs.map((sq) => `<option value="${esc(sq.id)}" ${Number(cw.nurturing_sequence_id) === Number(sq.id) ? "selected" : ""}>${esc(sq.name || `Sequência #${sq.id}`)}</option>`).join("")}
+            </select>`
+          : inp("crm.chatwoot.nurturing_sequence_id", "int?", 'type="number" min="1" placeholder="opcional"');
+        const kbStageGrid = kbStageDefs.map(([k, lbl]) => {
+          const curVal = stageMap[k] ?? "";
+          const ctrl = funnelStages.length
+            ? `<select data-act="kanban-stage" data-stage-key="${esc(k)}">
+                <option value="">— Não mapear —</option>
+                ${funnelStages.map((st) => `<option value="${esc(st.id)}" ${Number(curVal) === Number(st.id) ? "selected" : ""}>${esc(st.name || `Etapa #${st.id}`)}</option>`).join("")}
+              </select>`
+            : `<input type="number" min="1" data-act="kanban-stage" data-stage-key="${esc(k)}" value="${esc(curVal)}" placeholder="ID etapa">`;
+          return field(lbl, ctrl);
+        }).join("");
+        const kbPanelHtml = `
+        <div class="subcard" style="margin-top:14px;padding:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-elev,rgba(255,255,255,.02))">
+          <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <label class="check" style="font-weight:600">
+              <input type="checkbox" data-act="kanban-toggle" data-path="crm.chatwoot.kanban_enabled" data-type="bool" ${cw.kanban_enabled ? "checked" : ""}>
+              Sincronizar Kanban AstraChat automaticamente
+            </label>
+            <button type="button" class="btn btn-sm" data-act="discover-kanban">${ico("refresh")}Carregar Funis do ChatCRM</button>
+          </div>
+          <p class="muted small" style="margin:6px 0 0">Opt-in por cliente: quando desligado, nenhuma movimentação de card é feita no Kanban (ideal para contas em espelhamento).</p>
+          ${(cw.kanban_enabled || kbCache) ? `
+          <div class="form-grid cols-2" style="margin-top:12px">
+            ${field("Funil no ChatCRM", kbFunnelCtrl)}
+            ${field("Sequência de Nutrição (opcional)", kbSeqCtrl, "Inscreve o card automaticamente ao entrar em Nutrição.")}
+          </div>
+          <div class="form-grid cols-4" style="margin-top:10px">
+            ${kbStageGrid}
+          </div>
+          <div class="chips" style="margin-top:10px">
+            ${chk("crm.chatwoot.sync_items_to_card", "Anexar produto e valor (R$) ao card")}
+            ${chk("crm.chatwoot.create_closer_task_on_handoff", "Criar tarefa para o closer no handoff")}
+            ${chk("crm.chatwoot.allow_crm_in_sandbox", "Permitir sincronizar CRM/Kanban durante testes em Sandbox (somente contas de teste)")}
+          </div>
+          ${cw.allow_crm_in_sandbox ? `<p class="small" style="margin:6px 0 0;color:var(--warn,#f59e0b)">⚠️ Modo teste ativo: cards e tags serão atualizados no ChatCRM mesmo com Sandbox ligado. Desative antes de apontar para uma conta de cliente oficial.</p>` : ""}` : ""}
+        </div>`;
+
         const crmBlock = t.crm_provider === "chatwoot" ? `
         <div class="form-grid cols-4">
           ${field("Chatwoot account_id", inp("crm.chatwoot.account_id", "int", 'type="number" min="1"'))}
@@ -1449,7 +1525,8 @@
           ${field("Time de handoff (team_id)", inp("crm.chatwoot.handoff_team_id", "int?", 'type="number" min="1" placeholder="opcional"'))}
           ${field("Agente de handoff (assignee_id)", inp("crm.chatwoot.handoff_assignee_id", "int?", 'type="number" min="1" placeholder="opcional"'))}
         </div>
-        <div class="chips" style="margin-top:10px">${chk("crm.chatwoot.assignee_means_human", "Atendente atribuído pausa a IA (assignee_means_human)")}${chk("crm.chatwoot.create_missing", "Criar contato/conversa se não existir")}</div>`
+        <div class="chips" style="margin-top:10px">${chk("crm.chatwoot.assignee_means_human", "Atendente atribuído pausa a IA (assignee_means_human)")}${chk("crm.chatwoot.create_missing", "Criar contato/conversa se não existir")}</div>
+        ${kbPanelHtml}`
           : t.crm_provider === "ghl" ? `
         <div class="form-grid cols-4">
           ${field("GHL location_id", inp("crm.ghl.location_id", "str?"))}
@@ -1462,9 +1539,14 @@
         const catalogRows = items.length ? items.map((it, i) => {
           const p = it.price || {};
           const pct = p.amount && p.cash_amount ? Math.round((1 - Number(p.cash_amount) / Number(p.amount)) * 1000) / 10 : null;
+          const imgCnt = (it.images || []).length;
+          const vidCnt = (it.videos || []).length;
+          const mediaTag = (imgCnt || vidCnt)
+            ? ` · ${imgCnt ? `📷 ${imgCnt}` : ""}${imgCnt && vidCnt ? " " : ""}${vidCnt ? `🎬 ${vidCnt}` : ""}`
+            : "";
           return `<tr>
         <td class="mono">${esc(it.item_id)}</td>
-        <td><strong>${esc(it.name)}</strong><div class="muted small">${esc(it.category)}</div></td>
+        <td><strong>${esc(it.name)}</strong><div class="muted small">${esc(it.category)}${mediaTag}</div></td>
         <td class="num price">${p.amount == null ? `<span class="chip chip-warn">sob consulta</span>` : esc(brl(p.amount))}</td>
         <td class="num">${p.amount != null && (p.max_installments || 1) > 1 ? `${esc(p.max_installments)}x ${p.interest_free === false ? "c/ juros" : "s/ juros"}` : "—"}</td>
         <td class="num">${p.cash_amount != null ? `${esc(brl(p.cash_amount))}${pct ? `<div class="muted small">-${esc(pct)}%</div>` : ""}` : "—"}</td>
@@ -1568,6 +1650,7 @@
           <div class="chips">
             <button class="btn btn-sm" data-act="reset-fu-steps">${ico("rotate-ccw")}Padrão (2h → 1d → 3d → 7d)</button>
             <button class="btn btn-sm btn-primary" data-act="test-fu-dryrun">${ico("zap")}Simular régua agora</button>
+            <button class="btn btn-sm btn-success" data-act="run-fu-now">${ico("send")}Disparar pendentes agora</button>
           </div>
         </div>
         ${!planSpec.followup_allowed ? `<div class="notice notice-warn" style="margin-bottom:12px">${ico("lock")}<strong>Recurso bloqueado no Plano Essencial:</strong> A Régua de Follow-up Automático está disponível a partir do <strong>Plano Pro Vendas (R$ 1.690/mês)</strong>. Altere o Plano Comercial acima para ativar.</div>` : ""}
@@ -1934,9 +2017,40 @@
           return;
         }
         if (el.dataset.act === "crm-provider") {
-          if (el.value === "chatwoot" && !S.draft.crm?.chatwoot) setPath(S.draft, "crm.chatwoot", { account_id: 1, assignee_means_human: false });
+          if (el.value === "chatwoot" && !S.draft.crm?.chatwoot) {
+            setPath(S.draft, "crm.chatwoot", {
+              account_id: 1,
+              assignee_means_human: false,
+              kanban_enabled: false,
+              kanban_stage_map: {},
+              sync_items_to_card: true,
+              create_closer_task_on_handoff: true,
+            });
+          }
           if (el.value === "ghl" && !S.draft.crm?.ghl) setPath(S.draft, "crm.ghl", { token_setting: "ghl_vizzu_api_token", location_setting: "ghl_vizzu_location_id" });
           renderTenant();
+        } else if (el.dataset.act === "kanban-toggle") {
+          setPath(S.draft, "crm.chatwoot.kanban_enabled", !!el.checked);
+          if (S.draft.crm?.chatwoot) {
+            if (S.draft.crm.chatwoot.sync_items_to_card === undefined) S.draft.crm.chatwoot.sync_items_to_card = true;
+            if (S.draft.crm.chatwoot.create_closer_task_on_handoff === undefined) S.draft.crm.chatwoot.create_closer_task_on_handoff = true;
+            if (!S.draft.crm.chatwoot.kanban_stage_map) S.draft.crm.chatwoot.kanban_stage_map = {};
+          }
+          setDirty(true);
+          renderTenant();
+        } else if (el.dataset.act === "kanban-funnel") {
+          setPath(S.draft, "crm.chatwoot.kanban_funnel_id", convert(el));
+          setDirty(true);
+          renderTenant();
+        } else if (el.dataset.act === "kanban-stage") {
+          const skey = el.dataset.stageKey;
+          if (skey && S.draft.crm?.chatwoot) {
+            if (!S.draft.crm.chatwoot.kanban_stage_map) S.draft.crm.chatwoot.kanban_stage_map = {};
+            const nval = el.value === "" ? null : parseInt(el.value, 10);
+            if (nval && Number.isFinite(nval) && nval >= 1) S.draft.crm.chatwoot.kanban_stage_map[skey] = nval;
+            else delete S.draft.crm.chatwoot.kanban_stage_map[skey];
+            setDirty(true);
+          }
         } else if (el.dataset.act === "plan-tier") {
           const spec = PLAN_SPECS[el.value] || PLAN_SPECS.pro;
           S.draft.tenant.plan_tier = el.value;
@@ -1996,6 +2110,23 @@
         const i = Number(btn.dataset.i);
         const d = S.draft;
         switch (btn.dataset.act) {
+          case "discover-kanban": {
+            const tid = d.tenant.tenant_id;
+            const accId = Number(d.crm?.chatwoot?.account_id || 0);
+            const qs = accId >= 1 ? `?account_id=${encodeURIComponent(accId)}` : "";
+            const r = await act(btn, "Funis carregados do ChatCRM", () => api("GET", `/api/admin/tenants/${encodeURIComponent(tid)}/crm/kanban/discover${qs}`));
+            if (r.ok && r.data) {
+              S.kanbanDiscover[tid] = r.data;
+              const funnels = r.data.funnels || [];
+              if (funnels.length && !d.crm?.chatwoot?.kanban_funnel_id) {
+                setPath(S.draft, "crm.chatwoot.kanban_funnel_id", Number(funnels[0].id));
+                setDirty(true);
+              }
+              toast("ok", "ChatCRM conectado", `${funnels.length} funil(is) e ${(r.data.sequences || []).length} sequência(s) carregados.`);
+              renderTenant();
+            }
+            return;
+          }
           case "refresh-fu-board": {
             await reloadFollowupBoard(btn);
             return;
@@ -2062,6 +2193,16 @@
               outEl.innerHTML = r.data.eligible_count > 0
                 ? `<span class="text-ok">${ico("check-circle")}</span> <strong>${r.data.eligible_count} contato(s)</strong> receberiam follow-up agora: <em>"${esc(r.data.eligible[0].message.slice(0, 110))}…"</em>`
                 : `${ico("info")} <strong>${r.data.evaluated} conversa(s) avaliada(s)</strong> — nenhum lead aguardando retorno neste momento.`;
+            }
+            return;
+          }
+          case "run-fu-now": {
+            if (!confirm("Executar uma varredura real da régua de follow-up para enviar os toques que já venceram o prazo deste cliente?")) return;
+            const r = await act(btn, "Varredura de Follow-up executada", () => api("POST", "/api/admin/followup/run", { tenant_id: d.tenant.tenant_id, dry_run: false, force: false }));
+            const outEl = $("#fu-dryrun-result");
+            if (r.ok && outEl) {
+              outEl.innerHTML = `${ico("send")} <strong>${r.data.sent_count} mensagem(ns)</strong> enviada(s) (${r.data.evaluated} conversa(s) avaliada(s)).`;
+              await reloadFollowupBoard();
             }
             return;
           }
@@ -2343,11 +2484,13 @@
         const combo = F(f, "combo_label")?.value.trim() || "";
         const specs = (F(f, "specs")?.value || "").split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 6);
         const onReq = F(f, "on_request").checked;
-        const amount = onReq ? null : parseMoney(F(f, "amount").value);
-        const cash = onReq ? null : parseMoney(F(f, "cash_amount").value);
+        const rawAmount = onReq ? null : parseMoney(F(f, "amount").value);
+        const rawCash = onReq ? null : parseMoney(F(f, "cash_amount").value);
+        const amount = rawAmount != null && isFinite(Number(rawAmount)) ? Number(rawAmount) : null;
+        const cash = rawCash != null && isFinite(Number(rawCash)) ? Number(rawCash) : null;
         const nInst = Number(F(f, "max_installments").value) || 1;
         const intFree = F(f, "interest_free").checked;
-        const fmtBrl = (v) => (v == null ? "R$ —" : v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }));
+        const fmtBrl = (v) => (v == null || !isFinite(Number(v)) ? "R$ —" : Number(v).toLocaleString("pt-BR", { style: "currency", currency: "BRL" }));
 
         if (style === "retail_showcase") {
           const blocks = [`*${name}*`];
@@ -2375,13 +2518,45 @@
             if (cash != null && cash !== amount) lines.push(`À vista: ${fmtBrl(cash)}`);
             if (nInst > 1) {
               lines.push(intFree ? `Parcelamento: em até ${nInst}x de ${fmtBrl(amount / nInst)} no cartão sem juros`
-                : `Parcelamento: em até ${nInst}x no cartão (com juros)`);
+                : `Parcelamento: em até ${nInst}x no cartão com juros da operadora`);
             }
             blocks.push(lines.join("\n"));
           }
           box.textContent = blocks.join("\n\n");
         }
+        renderItemMediaThumbs();
       }
+
+      function renderItemMediaThumbs() {
+        const f = $("#form-item");
+        const box = $("#item-media-thumbs");
+        if (!f || !box) return;
+        const imgs = (F(f, "images")?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+        const vids = (F(f, "videos")?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+        if (!imgs.length && !vids.length) { box.innerHTML = ""; return; }
+        box.innerHTML = [
+          ...imgs.map((u, idx) => `<div class="item-media-chip"><img class="pg-media-thumb" src="${esc(u)}" alt="Foto ${idx + 1}"><button type="button" class="item-media-del" data-media-kind="images" data-media-idx="${idx}" title="Remover imagem" aria-label="Remover imagem">×</button></div>`),
+          ...vids.map((u, idx) => `<span class="pg-media-badge">${ico("play")}Vídeo ${idx + 1}<button type="button" class="item-media-del-inline" data-media-kind="videos" data-media-idx="${idx}" title="Remover vídeo" aria-label="Remover vídeo">×</button></span>`),
+        ].join("");
+      }
+
+      $("#item-media-thumbs")?.addEventListener("click", async (ev) => {
+        const delBtn = ev.target.closest("[data-media-kind]");
+        if (!delBtn) return;
+        const f = $("#form-item");
+        const kind = delBtn.dataset.mediaKind;
+        const idx = Number(delBtn.dataset.mediaIdx);
+        const area = F(f, kind);
+        const list = (area?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+        const removedUrl = list.splice(idx, 1)[0];
+        area.value = list.join("\n");
+        renderItemMediaThumbs();
+        const tid = S.draft?.tenant?.tenant_id;
+        const iid = F(f, "item_id")?.value.trim();
+        if (tid && iid && removedUrl && removedUrl.startsWith(`/media/catalog/${tid}/`)) {
+          await api("DELETE", `/api/admin/tenants/${encodeURIComponent(tid)}/catalog/${encodeURIComponent(iid)}/media?url=${encodeURIComponent(removedUrl)}`);
+        }
+      });
 
       async function uploadItemMedia(fileInput, targetField) {
         const files = Array.from(fileInput.files || []);
@@ -2392,16 +2567,24 @@
           iid = (F(f, "name").value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")) || "item";
           F(f, "item_id").value = iid;
         }
-        const headers = S.token ? { "X-Admin-Token": S.token } : {};
+        const token = localStorage.getItem(TOKEN_KEY);
+        const headers = token ? { "X-Admin-Token": token } : {};
         for (const file of files) {
           const fd = new FormData();
           fd.append("file", file);
-          const res = await fetch(
-            `/api/admin/tenants/${encodeURIComponent(S.draft.tenant.tenant_id)}/catalog/${encodeURIComponent(iid)}/media`,
-            { method: "POST", headers, body: fd },
-          );
+          let res;
+          try {
+            res = await fetch(
+              `/api/admin/tenants/${encodeURIComponent(S.draft.tenant.tenant_id)}/catalog/${encodeURIComponent(iid)}/media`,
+              { method: "POST", headers, body: fd },
+            );
+          } catch (e) {
+            toast("err", "Falha no upload de mídia", "Servidor inacessível (falha de rede).");
+            continue;
+          }
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
+            if (res.status === 401 && !S.authPrompted) { S.authPrompted = true; openAuth(); }
             toast("err", "Falha no upload de mídia", data.detail || `HTTP ${res.status}`);
             continue;
           }

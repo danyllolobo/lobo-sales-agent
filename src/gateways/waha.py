@@ -109,7 +109,7 @@ class WahaGateway(WhatsAppGateway):
 
         body = (p.get("body") or "").strip() or None
         ad_metadata = self._extract_ad_metadata(p, data)
-        quoted_id, quoted_text = self._extract_quoted(p, data)
+        quoted_id, quoted_text, quoted_type = self._extract_quoted(p, data)
         try:
             message = IncomingMessage(
                 message_id=msg_id,
@@ -125,6 +125,7 @@ class WahaGateway(WhatsAppGateway):
                 location=location,
                 quoted_message_id=quoted_id,
                 quoted_text=quoted_text,
+                quoted_type=quoted_type,
                 ad_metadata=ad_metadata,
                 ad_referral=dict(ad_metadata) if ad_metadata else None,
                 from_me=from_me,
@@ -187,23 +188,35 @@ class WahaGateway(WhatsAppGateway):
         return merged
 
     @staticmethod
-    def _extract_quoted(p: Mapping[str, Any], data: Mapping[str, Any]) -> tuple[str | None, str | None]:
-        """Extrai o ID e o texto da mensagem citada (replyTo / _data.quotedMsg / contextInfo)."""
+    def _extract_quoted(p: Mapping[str, Any], data: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
+        """Extrai `(quoted_id, quoted_text, quoted_type)` da mensagem citada (texto, imagem, vídeo, áudio ou doc)."""
         reply_to = p.get("replyTo") if isinstance(p.get("replyTo"), Mapping) else {}
+        reply_to_data = reply_to.get("_data") if isinstance(reply_to.get("_data"), Mapping) else {}
         quoted_msg = data.get("quotedMsg") if isinstance(data.get("quotedMsg"), Mapping) else {}
-        ctx = (
-            dig(data, "message", "extendedTextMessage", "contextInfo")
-            or dig(data, "contextInfo")
-            or {}
+        ctx_candidates = (
+            dig(data, "message", "extendedTextMessage", "contextInfo"),
+            dig(data, "message", "imageMessage", "contextInfo"),
+            dig(data, "message", "videoMessage", "contextInfo"),
+            dig(data, "message", "audioMessage", "contextInfo"),
+            dig(data, "message", "documentMessage", "contextInfo"),
+            dig(data, "Message", "extendedTextMessage", "contextInfo"),
+            dig(data, "Message", "ExtendedTextMessage", "ContextInfo"),
+            dig(data, "contextInfo"),
         )
-        ctx = ctx if isinstance(ctx, Mapping) else {}
-        proto_quoted = ctx.get("quotedMessage") if isinstance(ctx.get("quotedMessage"), Mapping) else {}
+        ctx = next((c for c in ctx_candidates if isinstance(c, Mapping)), {})
+        proto_quoted = (
+            ctx.get("quotedMessage")
+            if isinstance(ctx.get("quotedMessage"), Mapping)
+            else (ctx.get("QuotedMessage") if isinstance(ctx.get("QuotedMessage"), Mapping) else {})
+        )
 
         quoted_id_raw = (
             reply_to.get("id")
             or quoted_msg.get("id")
             or data.get("quotedStanzaID")
             or ctx.get("stanzaId")
+            or ctx.get("stanzaID")
+            or ctx.get("StanzaID")
         )
         if isinstance(quoted_id_raw, Mapping):
             quoted_id_raw = quoted_id_raw.get("_serialized") or quoted_id_raw.get("id")
@@ -213,20 +226,74 @@ class WahaGateway(WhatsAppGateway):
             reply_to.get("body"),
             reply_to.get("text"),
             reply_to.get("caption"),
+            reply_to_data.get("body"),
+            reply_to_data.get("caption"),
             quoted_msg.get("body"),
             quoted_msg.get("caption"),
             quoted_msg.get("text"),
             quoted_msg.get("conversation"),
             proto_quoted.get("conversation"),
+            proto_quoted.get("Conversation"),
             dig(proto_quoted, "extendedTextMessage", "text"),
+            dig(proto_quoted, "ExtendedTextMessage", "Text"),
             dig(proto_quoted, "imageMessage", "caption"),
+            dig(proto_quoted, "ImageMessage", "Caption"),
             dig(proto_quoted, "videoMessage", "caption"),
+            dig(proto_quoted, "VideoMessage", "Caption"),
+            dig(proto_quoted, "documentMessage", "caption"),
         )
         quoted_text = next(
             (str(c).strip() for c in candidates if isinstance(c, str) and c.strip()),
             None,
         )
-        return quoted_id, quoted_text
+
+        quoted_type: str | None = None
+        raw_qtype = str(
+            reply_to.get("type")
+            or reply_to_data.get("type")
+            or quoted_msg.get("type")
+            or ""
+        ).strip().lower()
+        if raw_qtype in ("image", "photo"):
+            quoted_type = "image"
+        elif raw_qtype in ("video", "ptv"):
+            quoted_type = "video"
+        elif raw_qtype in ("audio", "ptt"):
+            quoted_type = "audio"
+        elif raw_qtype in ("document", "file"):
+            quoted_type = "document"
+        elif raw_qtype in ("chat", "text"):
+            quoted_type = "text"
+
+        if quoted_type is None:
+            if proto_quoted.get("imageMessage") or proto_quoted.get("ImageMessage"):
+                quoted_type = "image"
+            elif proto_quoted.get("videoMessage") or proto_quoted.get("VideoMessage") or proto_quoted.get("ptvMessage"):
+                quoted_type = "video"
+            elif proto_quoted.get("audioMessage") or proto_quoted.get("AudioMessage"):
+                quoted_type = "audio"
+            elif proto_quoted.get("documentMessage") or proto_quoted.get("DocumentMessage"):
+                quoted_type = "document"
+            else:
+                q_mime = str(
+                    reply_to.get("mimetype")
+                    or dig(reply_to, "media", "mimetype")
+                    or reply_to_data.get("mimetype")
+                    or quoted_msg.get("mimetype")
+                    or ""
+                ).lower()
+                if q_mime.startswith("image/"):
+                    quoted_type = "image"
+                elif q_mime.startswith("video/"):
+                    quoted_type = "video"
+                elif q_mime.startswith("audio/"):
+                    quoted_type = "audio"
+                elif q_mime:
+                    quoted_type = "document"
+                elif quoted_text:
+                    quoted_type = "text"
+
+        return quoted_id, quoted_text, quoted_type
 
     @staticmethod
     def _resolve_lid(data: Mapping[str, Any], from_me: bool) -> str | None:

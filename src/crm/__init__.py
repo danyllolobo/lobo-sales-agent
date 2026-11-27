@@ -49,6 +49,13 @@ def create_crm(
             bot_agent_ids=cfg.bot_agent_ids,
             assignee_means_human=cfg.assignee_means_human,
             create_missing=cfg.create_missing,
+            kanban_enabled=cfg.kanban_enabled,
+            kanban_funnel_id=cfg.kanban_funnel_id,
+            kanban_stage_map=cfg.kanban_stage_map,
+            nurturing_sequence_id=cfg.nurturing_sequence_id,
+            sync_items_to_card=cfg.sync_items_to_card,
+            create_closer_task_on_handoff=cfg.create_closer_task_on_handoff,
+            allow_crm_in_sandbox=cfg.allow_crm_in_sandbox,
             client=client,
         )
 

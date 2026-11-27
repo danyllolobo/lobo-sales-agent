@@ -354,7 +354,13 @@ class HandoffService:
             except Exception:  # noqa: BLE001
                 is_sandbox = False
 
-        if is_sandbox:
+        allow_sandbox_crm = bool(
+            tenant_data is not None
+            and tenant_data.crm.chatwoot is not None
+            and tenant_data.crm.chatwoot.allow_crm_in_sandbox
+        )
+
+        if is_sandbox and not allow_sandbox_crm:
             lead.is_sandbox = True
             crm_skipped_reason = "sandbox"
             logger.info(
@@ -363,6 +369,13 @@ class HandoffService:
                 lead.log_context(),
             )
         elif tenant_data is not None:
+            if is_sandbox and allow_sandbox_crm:
+                lead.is_sandbox = True
+                logger.info(
+                    "Handoff em modo Sandbox autorizado explicitamente (allow_crm_in_sandbox=True) reason=%s %s",
+                    reason.value,
+                    lead.log_context(),
+                )
             try:
                 crm = self._crm_resolver(tenant_data)
                 if crm is None:
@@ -371,6 +384,27 @@ class HandoffService:
                     note = self.build_note(lead, tenant_data, reason, summary, suggested, paused_until)
                     await crm.escalate_to_human(lead, note)
                     crm_synced = True
+                    # Onda 3: sincronização opcional no AstraChat Kanban (100% opt-in e não-bloqueante)
+                    if getattr(crm, "kanban_enabled", False) and hasattr(crm, "sync_lead_kanban_stage"):
+                        try:
+                            await crm.sync_lead_kanban_stage(lead, "hot_closer")
+                            if getattr(crm, "create_closer_task_on_handoff", True) and hasattr(crm, "create_card_task"):
+                                task_title = (
+                                    f"Fechamento quente — {lead.name or format_phone_br(lead.phone)}"
+                                    if reason is HandoffReason.QUALIFIED_CLOSER_READY
+                                    else f"Assumir atendimento ({REASON_LABELS[reason]}) — {lead.name or format_phone_br(lead.phone)}"
+                                )
+                                await crm.create_card_task(
+                                    lead,
+                                    title=task_title,
+                                    description=suggested or summary,
+                                )
+                        except Exception as kb_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Falha não-crítica ao sincronizar Kanban no handoff (%s) %s",
+                                type(kb_exc).__name__,
+                                lead.log_context(),
+                            )
             except LoboError as exc:
                 errors.append(f"crm:{type(exc).__name__}")
             except Exception as exc:  # noqa: BLE001 - handoff nunca pode falhar

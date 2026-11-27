@@ -320,6 +320,7 @@ class StandardTag(StrEnum):
     NURTURING = "nutricao"
     LOST = "perdido"
     HOT_CLOSER = "pronto_closer"
+    NO_FOLLOWUP = "sem_followup"
 
 
 # --------------------------------------------------------------------------- #
@@ -450,6 +451,7 @@ class IncomingMessage(_PhoneMaskedModel):
     transcription: str | None = None
     quoted_message_id: str | None = None
     quoted_text: str | None = None
+    quoted_type: str | None = None
     # Metadados isolados de anúncio ("Click to WhatsApp" / Meta Ads): ad_id, ad_title, ad_body, ad_url, ctwa_clid...
     ad_metadata: dict[str, Any] = Field(default_factory=dict)
     ad_referral: dict[str, Any] | None = None
@@ -547,7 +549,23 @@ class IncomingMessage(_PhoneMaskedModel):
                 base = self.text or "[mensagem não suportada]"
 
         if self.quoted_text:
+            if self.quoted_type in ("image", "video", "audio", "document"):
+                kind_label = {
+                    "image": "a imagem",
+                    "video": "o vídeo",
+                    "audio": "o áudio",
+                    "document": "o documento",
+                }[self.quoted_type]
+                return f'[Lead respondeu citando {kind_label}: "{self.quoted_text}"]\n{base}'
             return f'[Lead respondeu citando a mensagem: "{self.quoted_text}"]\n{base}'
+        if self.quoted_type in ("image", "video", "audio", "document"):
+            kind_label = {
+                "image": "uma imagem",
+                "video": "um vídeo",
+                "audio": "um áudio",
+                "document": "um documento",
+            }[self.quoted_type]
+            return f"[Lead respondeu citando {kind_label} enviada anteriormente]\n{base}"
         return base
 
     @property
@@ -859,24 +877,44 @@ def _is_list_paragraph(para: str) -> bool:
     return bool(_LIST_LINE_RE.match(lines[0]))
 
 
-_CARD_TITLE_LINE_RE = re.compile(r"^\*[^*\n]{2,110}\*$")
+_CARD_TITLE_LINE_RE = re.compile(r"^(?:[^\w\s*]{1,3}\s*)?\*[^*\n]{2,110}\*$")
 _CARD_BODY_LINE_RE = re.compile(
-    r"^(?:[✅☑️✔️❄️👉💵💳🛡️✨•\-]|(?:\*)?(?:À vista|No cartão|Investimento|Parcelamento)\s*:)",
+    r"^(?:(?:✅|☑️|✔️|❄️|👉|💵|💳|🛡️|✨|•|-)|(?:\*)?(?:À vista|A vista|No cartão|No cartao|Investimento|Parcelamento|Valor|Obs\.?|Observa[çc][ãa]o|Garantia)\s*:)",
     re.IGNORECASE,
 )
-_CARD_SUBTITLE_LINE_RE = re.compile(r"^[A-Z0-9À-Ü][^?\n]{1,65}\s*\|\s*[^?\n]{1,65}$|^[A-Za-z0-9À-Ü][^?\n]{1,60}\s*\|\s*[^?\n]{1,60}$")
+_CARD_SUBTITLE_LINE_RE = re.compile(r"^[A-Za-z0-9À-Ü][^?\n]{1,65}\s*\|\s*[^?\n]{1,65}$")
+_CARD_SHORT_TAG_LINE_RE = re.compile(r"^[A-Za-z0-9À-Ü][A-Za-z0-9À-Üx×\s/+.,\-]{1,36}$")
 
 
-def _is_card_body_para(para: str) -> bool:
+def _is_strict_card_body_para(para: str) -> bool:
     lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
-    if not lines:
+    if not lines or lines[-1].endswith("?"):
+        return False
+    return bool(_CARD_BODY_LINE_RE.match(lines[0]))
+
+
+def _is_card_subtitle_para(para: str, next_para: str | None = None) -> bool:
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    if not lines or len(lines) > 2:
         return False
     first = lines[0]
-    if _CARD_BODY_LINE_RE.match(first):
+    if first.endswith("?"):
+        return False
+    if _CARD_SUBTITLE_LINE_RE.match(first):
         return True
-    if len(lines) <= 2 and _CARD_SUBTITLE_LINE_RE.match(first) and not first.endswith("?"):
+    if (
+        len(lines) == 1
+        and not first.endswith(".")
+        and _CARD_SHORT_TAG_LINE_RE.match(first)
+        and next_para is not None
+        and _is_strict_card_body_para(next_para)
+    ):
         return True
     return False
+
+
+def _is_card_body_para(para: str, next_para: str | None = None) -> bool:
+    return _is_strict_card_body_para(para) or _is_card_subtitle_para(para, next_para=next_para)
 
 
 def _is_formatted_card_block(para: str) -> bool:
@@ -886,7 +924,7 @@ def _is_formatted_card_block(para: str) -> bool:
     joined = "\n".join(lines[1:])
     return any(
         token in joined
-        for token in ("💵", "💳", "👉", "Investimento:", "Parcelamento:", "✅", "❄️", "• ")
+        for token in ("💵", "💳", "👉", "Investimento:", "Parcelamento:", "✅", "☑️", "✔️", "❄️", "🛡️", "• ")
     )
 
 
@@ -894,21 +932,84 @@ def _is_semantic_block(para: str) -> bool:
     return _is_list_paragraph(para) or _is_formatted_card_block(para)
 
 
+def _pre_split_card_boundaries(paragraphs: list[str]) -> list[str]:
+    """Separa prosa introdutória ou pergunta de fechamento coladas com `\n` simples ao card."""
+    split_intro: list[str] = []
+    for i, para in enumerate(paragraphs):
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        next_para = paragraphs[i + 1] if i + 1 < len(paragraphs) else None
+        next_next = paragraphs[i + 2] if i + 2 < len(paragraphs) else None
+        if len(lines) >= 2 and not _CARD_TITLE_LINE_RE.match(lines[0]) and not _CARD_BODY_LINE_RE.match(lines[0]):
+            title_idx = next(
+                (
+                    k
+                    for k in range(1, len(lines))
+                    if _CARD_TITLE_LINE_RE.match(lines[k])
+                    and not lines[k].endswith("?")
+                    and not _CARD_BODY_LINE_RE.match(lines[k])
+                ),
+                -1,
+            )
+            if title_idx > 0:
+                tail = lines[title_idx + 1 :]
+                tail_has_card = any(
+                    _CARD_BODY_LINE_RE.match(ln) or _CARD_SUBTITLE_LINE_RE.match(ln) for ln in tail
+                )
+                next_has_card = next_para is not None and _is_card_body_para(next_para, next_para=next_next)
+                if tail_has_card or next_has_card:
+                    split_intro.append("\n".join(lines[:title_idx]))
+                    split_intro.append("\n".join(lines[title_idx:]))
+                    continue
+        split_intro.append(para)
+
+    out: list[str] = []
+    for para in split_intro:
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        if (
+            len(lines) >= 2
+            and (_CARD_TITLE_LINE_RE.match(lines[0]) or _CARD_BODY_LINE_RE.match(lines[0]))
+            and lines[-1].endswith("?")
+            and not _CARD_BODY_LINE_RE.match(lines[-1])
+            and not _CARD_TITLE_LINE_RE.match(lines[-1])
+        ):
+            cut = len(lines) - 1
+            while (
+                cut > 1
+                and not _CARD_BODY_LINE_RE.match(lines[cut - 1])
+                and not _CARD_TITLE_LINE_RE.match(lines[cut - 1])
+                and not _CARD_SUBTITLE_LINE_RE.match(lines[cut - 1])
+            ):
+                cut -= 1
+            card_head = "\n".join(lines[:cut]).strip()
+            closing_tail = "\n".join(lines[cut:]).strip()
+            if card_head and closing_tail:
+                out.append(card_head)
+                out.append(closing_tail)
+                continue
+        out.append(para)
+    return out
+
+
 def _coalesce_formatted_cards(paragraphs: list[str]) -> list[str]:
     """Une parágrafos pertencentes ao mesmo card visual (retail_showcase / service_clean)."""
+    paragraphs = _pre_split_card_boundaries(paragraphs)
     out: list[str] = []
     i = 0
     while i < len(paragraphs):
         para = paragraphs[i]
         lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
         if lines and _CARD_TITLE_LINE_RE.match(lines[0]) and not lines[0].endswith("?"):
-            # Caso o card inteiro já esteja em blocos seguintes (ou parcialmente no primeiro parágrafo)
+            next_p = paragraphs[i + 1] if i + 1 < len(paragraphs) else None
+            next_next_p = paragraphs[i + 2] if i + 2 < len(paragraphs) else None
             has_body_inside = any(_CARD_BODY_LINE_RE.match(ln) or _CARD_SUBTITLE_LINE_RE.match(ln) for ln in lines[1:])
-            has_next_body = (i + 1 < len(paragraphs)) and _is_card_body_para(paragraphs[i + 1])
+            has_next_body = next_p is not None and _is_card_body_para(next_p, next_para=next_next_p)
             if has_body_inside or has_next_body:
                 card_parts = [para]
                 j = i + 1
-                while j < len(paragraphs) and _is_card_body_para(paragraphs[j]):
+                while j < len(paragraphs):
+                    after_j = paragraphs[j + 1] if j + 1 < len(paragraphs) else None
+                    if not _is_card_body_para(paragraphs[j], next_para=after_j):
+                        break
                     card_parts.append(paragraphs[j])
                     j += 1
                 combined = "\n\n".join(card_parts)

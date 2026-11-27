@@ -21,8 +21,10 @@ Fluxo completo do grafo (`ARCHITECTURE.md` §1 e §4):
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -57,6 +59,7 @@ from src.core.schemas import (
     OutgoingMediaPlan,
     OutgoingMessage,
     Provider,
+    StandardTag,
     TERMINAL_LEAD_STATUSES,
     mask_phone,
     normalize_phone,
@@ -282,7 +285,7 @@ class LeadConversationStore:
         prefix_len = len(self._prefix) + 1
         for key in keys:
             rest = key[prefix_len:]
-            if ":" not in rest:
+            if ":" not in rest or rest.startswith("inbound_at:"):
                 continue
             key_tenant, phone = rest.rsplit(":", 1)
             if tenant_id and key_tenant != tenant_id:
@@ -505,6 +508,7 @@ class SalesAgentRunner:
                 if batch.needs_transcription:
                     batch = await self._transcriber.transcribe_batch(batch, gateway=gateway)
 
+            batch = self._enrich_batch_quoted_context(batch, lead)
             user_message = HumanMessage(content=batch.combined_text)
             initial_state: AgentState = {
                 "turn_id": turn_id,
@@ -542,6 +546,13 @@ class SalesAgentRunner:
                     await self._safe_react(gateway, batch, reaction_emoji)
                 await self._dispatch_outgoing(
                     gateway, outgoing, media_plan=media_plan, lead=updated_lead
+                )
+            if not final_state.get("silenced"):
+                await self._sync_turn_crm_kanban(
+                    batch.tenant_id,
+                    updated_lead,
+                    executed_tools=executed_tools,
+                    handoff_requested=bool(final_state.get("human_handoff_requested")),
                 )
             await self._conv_store.save(updated_lead, updated_messages)
 
@@ -605,6 +616,98 @@ class SalesAgentRunner:
                 outgoing_message=outgoing,
                 lead=lead,
                 latency_ms=latency_ms,
+            )
+
+    async def _sync_turn_crm_kanban(
+        self,
+        tenant_id: str,
+        lead: LeadProfile,
+        *,
+        executed_tools: list[ToolResult],
+        handoff_requested: bool = False,
+    ) -> None:
+        """Sincroniza estágio, tags e itens do card no AstraChat Kanban ao fim do turno (opt-in e não-bloqueante)."""
+        is_sandbox = bool(
+            lead.is_sandbox or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
+        )
+        try:
+            tenant = self._store.get(tenant_id)
+            crm = self._crm_resolver(tenant)
+        except Exception:  # noqa: BLE001
+            return
+        if crm is None or not getattr(crm, "kanban_enabled", False):
+            return
+        if is_sandbox and not getattr(crm, "allow_crm_in_sandbox", False):
+            return
+
+        try:
+            if lead.status in (LeadStatus.CLOSED_LOST, LeadStatus.CLOSED_NOT_FIT, LeadStatus.LOST):
+                close_reason = lead.attributes.get("followup_cancelled_reason") or lead.status.value
+                if hasattr(crm, "add_tags"):
+                    await crm.add_tags(lead, [StandardTag.LOST, StandardTag.NO_FOLLOWUP])
+                if hasattr(crm, "sync_lead_kanban_stage"):
+                    await crm.sync_lead_kanban_stage(
+                        lead,
+                        "lost",
+                        lead_status="lost",
+                        close_reason=close_reason,
+                    )
+                return
+
+            if lead.status is LeadStatus.VISIT_SCHEDULED:
+                if hasattr(crm, "add_tags"):
+                    await crm.add_tags(lead, [StandardTag.VISIT_SCHEDULED, StandardTag.NO_FOLLOWUP])
+                if hasattr(crm, "sync_lead_kanban_stage"):
+                    await crm.sync_lead_kanban_stage(lead, "visit_scheduled")
+                return
+
+            if handoff_requested or lead.status is LeadStatus.HUMAN_HANDOFF:
+                # HandoffService já sincroniza `hot_closer` e cria tarefa quando acionado; garante sincronia se veio via fallback
+                if hasattr(crm, "sync_lead_kanban_stage"):
+                    await crm.sync_lead_kanban_stage(lead, "hot_closer")
+                return
+
+            if lead.attributes.get("followup_cancelled") == "true" and hasattr(crm, "add_tags"):
+                await crm.add_tags(lead, [StandardTag.NO_FOLLOWUP])
+
+            if lead.status is LeadStatus.QUALIFIED:
+                if hasattr(crm, "sync_lead_kanban_stage"):
+                    await crm.sync_lead_kanban_stage(lead, "qualifying")
+                if getattr(crm, "sync_items_to_card", True) and hasattr(crm, "add_card_item"):
+                    for res in executed_tools:
+                        if not res.ok or not isinstance(res.data, dict):
+                            continue
+                        items_pool: list[dict[str, Any]] = []
+                        if res.tool == "get_realtime_price":
+                            items_pool.append(res.data)
+                        elif res.tool == "search_catalog" and not res.data.get("featured_fallback"):
+                            raw_results = res.data.get("results") or []
+                            if len(raw_results) == 1 and isinstance(raw_results[0], dict):
+                                items_pool.append(raw_results[0])
+                        for it in items_pool:
+                            if it.get("in_stock", True) and it.get("price_available", True) and it.get("price") is not None:
+                                title = str(it.get("name") or "").strip()
+                                try:
+                                    cents = int(round(float(it["price"]) * 100))
+                                except (TypeError, ValueError):
+                                    cents = 0
+                                if title and cents > 0:
+                                    await crm.add_card_item(lead, title=title, value_cents=cents, quantity=1)
+                return
+
+            if lead.status is LeadStatus.IN_PROGRESS and hasattr(crm, "sync_lead_kanban_stage"):
+                attrs = lead.attributes or {}
+                has_need = any(
+                    attrs.get(k)
+                    for k in ("tamanho", "tecnologia", "firmeza", "especialidade", "modalidade_interesse", "publico")
+                )
+                stage_key = "qualifying" if (lead.name and has_need) else "new_lead"
+                await crm.sync_lead_kanban_stage(lead, stage_key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Falha não-crítica ao sincronizar CRM Kanban no turno tenant=%s (%s)",
+                tenant_id,
+                type(exc).__name__,
             )
 
     def _safe_resolve_gateway(self, provider: Provider) -> WhatsAppGateway | None:
@@ -708,6 +811,128 @@ class SalesAgentRunner:
         """Duração de digitação proporcional entre partes (1.5s a 2.5s)."""
         return round(min(max(len(chunk_text) * 0.012, 1.5), 2.5), 2)
 
+    _CATALOG_MEDIA_MIMES: dict[str, str] = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+    }
+
+    def _build_catalog_media_attachment(
+        self,
+        raw_url: str,
+        *,
+        media_type: MessageType,
+    ) -> MediaAttachment:
+        """Constrói `MediaAttachment` seguro: usa URL pública se configurada ou base64 para arquivos locais."""
+        clean_url = (raw_url or "").strip()
+        path_part = clean_url.split("?", 1)[0].split("#", 1)[0]
+        filename = os.path.basename(path_part) or None
+        ext = os.path.splitext(path_part.lower())[1]
+        mimetype = self._CATALOG_MEDIA_MIMES.get(ext) or (
+            "image/jpeg" if media_type is MessageType.IMAGE else "video/mp4"
+        )
+
+        prefix = "/media/catalog/"
+        if clean_url.startswith(prefix):
+            base_url = (getattr(self._settings, "public_base_url", None) or "").strip().rstrip("/")
+            if base_url:
+                return MediaAttachment(url=f"{base_url}{clean_url}", mimetype=mimetype, filename=filename)
+
+            rel = path_part[len(prefix) :]
+            parts = [p for p in rel.split("/") if p]
+            if len(parts) == 2 and ".." not in parts and hasattr(self._settings, "media_dir"):
+                catalog_root = (self._settings.media_dir / "catalog").resolve()
+                target = (catalog_root / parts[0] / parts[1]).resolve()
+                if target.is_relative_to(catalog_root) and target.is_file():
+                    b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+                    return MediaAttachment(data_base64=b64, mimetype=mimetype, filename=filename)
+
+        return MediaAttachment(url=clean_url, mimetype=mimetype, filename=filename)
+
+    @staticmethod
+    def _record_outbound_msg(lead: LeadProfile | None, message_id: str | None, entry: dict[str, str]) -> None:
+        """Indexa `message_id` enviado pelo bot (imagem/vídeo/texto) para resolver respostas citadas futuras."""
+        if lead is None or not message_id:
+            return
+        full_id = message_id.strip()
+        if not full_id:
+            return
+        try:
+            raw = lead.attributes.get("_outbound_msg_map")
+            mapping: dict[str, dict[str, str]] = json.loads(raw) if raw else {}
+            if not isinstance(mapping, dict):
+                mapping = {}
+        except Exception:  # noqa: BLE001
+            mapping = {}
+        mapping[full_id] = entry
+        if "_" in full_id:
+            short_id = full_id.rsplit("_", 1)[-1].strip()
+            if short_id and len(short_id) >= 4:
+                mapping[short_id] = entry
+        if len(mapping) > 60:
+            # Mantém as entradas mais recentes
+            keys_to_keep = list(mapping.keys())[-60:]
+            mapping = {k: mapping[k] for k in keys_to_keep}
+        lead.attributes["_outbound_msg_map"] = json.dumps(mapping, ensure_ascii=False)
+
+    @staticmethod
+    def _enrich_batch_quoted_context(batch: MessageBatch, lead: LeadProfile) -> MessageBatch:
+        """Resolve `quoted_message_id` / `quoted_type` (foto, vídeo ou texto) usando o índice de saídas do bot."""
+        if not any(m.quoted_message_id or m.quoted_type for m in batch.messages):
+            return batch
+        try:
+            raw = lead.attributes.get("_outbound_msg_map")
+            mapping: dict[str, Any] = json.loads(raw) if raw else {}
+            if not isinstance(mapping, dict):
+                mapping = {}
+        except Exception:  # noqa: BLE001
+            mapping = {}
+
+        last_media_title = (lead.attributes.get("_last_sent_media_title") or "").strip()
+        changed = False
+        enriched_msgs = []
+        for m in batch.messages:
+            entry: dict[str, Any] | None = None
+            if m.quoted_message_id:
+                qid = m.quoted_message_id.strip()
+                cand = mapping.get(qid)
+                if cand is None and "_" in qid:
+                    cand = mapping.get(qid.rsplit("_", 1)[-1].strip())
+                if isinstance(cand, dict):
+                    entry = cand
+
+            new_qtext = m.quoted_text
+            new_qtype = m.quoted_type
+            if entry is not None:
+                etype = str(entry.get("type") or "")
+                item_name = str(entry.get("item_name") or "").strip()
+                preview = str(entry.get("preview") or "").strip()
+                if etype in ("image", "video") and item_name:
+                    new_qtype = etype
+                    media_label = "vídeo" if etype == "video" else "foto"
+                    new_qtext = (
+                        f"{media_label} enviada por você do produto {item_name}"
+                        if not new_qtext
+                        else f"{media_label} do produto {item_name}: {new_qtext}"
+                    )
+                elif etype == "text" and preview and not new_qtext:
+                    new_qtype = "text"
+                    new_qtext = preview
+            elif not new_qtext and new_qtype in ("image", "video") and last_media_title:
+                media_label = "vídeo" if new_qtype == "video" else "foto"
+                new_qtext = f"{media_label} enviada por você do produto {last_media_title}"
+
+            if new_qtext != m.quoted_text or new_qtype != m.quoted_type:
+                m = m.model_copy(update={"quoted_text": new_qtext, "quoted_type": new_qtype})
+                changed = True
+            enriched_msgs.append(m)
+
+        return batch.model_copy(update={"messages": enriched_msgs}) if changed else batch
+
     async def _dispatch_outgoing(
         self,
         gateway: WhatsAppGateway | None,
@@ -741,10 +966,6 @@ class SalesAgentRunner:
 
         # Envio ordenado Fase 2: Imagens -> Vídeos -> Pausa de processamento -> Texto/Card
         if media_plan is not None and (media_plan.images or media_plan.videos):
-            base_url = (getattr(self._settings, "public_base_url", None) or "").strip().rstrip("/")
-            def _full_url(u: str) -> str:
-                return f"{base_url}{u}" if (base_url and u.startswith("/")) else u
-
             sent_any_media = False
             images = list(media_plan.images[:5])
             for idx, img_url in enumerate(images):
@@ -756,19 +977,25 @@ class SalesAgentRunner:
                     chat_id=outgoing.chat_id,
                     type=MessageType.IMAGE,
                     text="",
-                    media=MediaAttachment(url=_full_url(img_url)),
+                    media=self._build_catalog_media_attachment(img_url, media_type=MessageType.IMAGE),
                     simulate_typing=False,
                     turn_id=outgoing.turn_id,
                 )
                 try:
                     img_res = await gateway.deliver(img_msg)
                     sent_any_media = True
-                    if self._pause is not None and img_res.message_id:
-                        await self._pause.register_bot_outbound(
-                            outgoing.tenant_id,
-                            outgoing.contact_phone,
-                            message_id=img_res.message_id,
+                    if img_res.message_id:
+                        self._record_outbound_msg(
+                            lead,
+                            img_res.message_id,
+                            {"type": "image", "item_id": media_plan.item_id, "item_name": media_plan.title},
                         )
+                        if self._pause is not None:
+                            await self._pause.register_bot_outbound(
+                                outgoing.tenant_id,
+                                outgoing.contact_phone,
+                                message_id=img_res.message_id,
+                            )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Falha não-crítica ao enviar imagem do card (%s) item=%s",
@@ -788,7 +1015,7 @@ class SalesAgentRunner:
                     chat_id=outgoing.chat_id,
                     type=MessageType.VIDEO,
                     text="",
-                    media=MediaAttachment(url=_full_url(vid_url)),
+                    media=self._build_catalog_media_attachment(vid_url, media_type=MessageType.VIDEO),
                     simulate_typing=False,
                     turn_id=outgoing.turn_id,
                 )
@@ -796,12 +1023,18 @@ class SalesAgentRunner:
                     vid_res = await gateway.deliver(vid_msg)
                     sent_any_media = True
                     sent_videos += 1
-                    if self._pause is not None and vid_res.message_id:
-                        await self._pause.register_bot_outbound(
-                            outgoing.tenant_id,
-                            outgoing.contact_phone,
-                            message_id=vid_res.message_id,
+                    if vid_res.message_id:
+                        self._record_outbound_msg(
+                            lead,
+                            vid_res.message_id,
+                            {"type": "video", "item_id": media_plan.item_id, "item_name": media_plan.title},
                         )
+                        if self._pause is not None:
+                            await self._pause.register_bot_outbound(
+                                outgoing.tenant_id,
+                                outgoing.contact_phone,
+                                message_id=vid_res.message_id,
+                            )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Falha não-crítica ao enviar vídeo do card (%s) item=%s",
@@ -821,16 +1054,24 @@ class SalesAgentRunner:
                 if media_plan.item_id not in prev_ids:
                     prev_ids.append(media_plan.item_id)
                 lead.attributes["_sent_media_item_ids"] = ",".join(prev_ids[-30:])
+                if media_plan.title:
+                    lead.attributes["_last_sent_media_title"] = media_plan.title
 
         if len(chunks) <= 1:
             try:
                 send_res = await gateway.deliver(outgoing)
-                if self._pause is not None and send_res.message_id:
-                    await self._pause.register_bot_outbound(
-                        outgoing.tenant_id,
-                        outgoing.contact_phone,
-                        message_id=send_res.message_id,
+                if send_res.message_id:
+                    self._record_outbound_msg(
+                        lead,
+                        send_res.message_id,
+                        {"type": "text", "preview": (outgoing.text or "")[:180]},
                     )
+                    if self._pause is not None:
+                        await self._pause.register_bot_outbound(
+                            outgoing.tenant_id,
+                            outgoing.contact_phone,
+                            message_id=send_res.message_id,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.error(
                     "Falha ao enviar OutgoingMessage no gateway (%s) %s",
@@ -859,12 +1100,18 @@ class SalesAgentRunner:
             )
             try:
                 send_res = await gateway.deliver(part_msg)
-                if self._pause is not None and send_res.message_id:
-                    await self._pause.register_bot_outbound(
-                        outgoing.tenant_id,
-                        outgoing.contact_phone,
-                        message_id=send_res.message_id,
+                if send_res.message_id:
+                    self._record_outbound_msg(
+                        lead,
+                        send_res.message_id,
+                        {"type": "text", "preview": chunk_text[:180]},
                     )
+                    if self._pause is not None:
+                        await self._pause.register_bot_outbound(
+                            outgoing.tenant_id,
+                            outgoing.contact_phone,
+                            message_id=send_res.message_id,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.error(
                     "Falha ao enviar parte %d/%d de OutgoingMessage no gateway (%s) %s",

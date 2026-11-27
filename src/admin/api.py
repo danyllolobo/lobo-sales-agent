@@ -33,10 +33,11 @@ from src.agent.prompts import (
     sanitize_prompt_layer,
 )
 from src.agent.state import ConversationStage
-from src.core.exceptions import ConfigurationError, GatewayError, LoboError, TenantNotFoundError
+from src.core.exceptions import ConfigurationError, CRMError, GatewayError, LoboError, TenantNotFoundError
 from src.core.sandbox import SandboxConfig
 from src.core.schemas import (
     PLAN_SPECS,
+    CRMProvider,
     LeadProfile,
     OutgoingMessage,
     Provider,
@@ -553,6 +554,63 @@ async def catalog_media_delete(
     return {"deleted": True, "file_removed": deleted_file, "item_id": item_id, "url": clean_url}
 
 
+@router.get("/tenants/{tenant_id}/crm/kanban/discover")
+async def crm_kanban_discover(
+    request: Request,
+    tenant_id: TenantId,
+    account_id: int | None = None,
+) -> dict[str, Any]:
+    """Consulta funis, etapas e sequências do AstraChat Kanban na conta ChatCRM do tenant."""
+    t = _tenant_or_404(request, tenant_id)
+    st = _state(request)
+    settings = st.settings
+    if not settings.chatwoot_enabled or settings.chatwoot_api_token is None or not settings.chatwoot_base_url:
+        raise HTTPException(
+            status_code=400,
+            detail="ChatCRM / AstraChat não configurado no servidor (defina CHATWOOT_BASE_URL e CHATWOOT_API_TOKEN no .env).",
+        )
+    target_account_id = account_id or (t.crm.chatwoot.account_id if t.crm.chatwoot else None)
+    if target_account_id is None or target_account_id < 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Informe um account_id válido do ChatCRM/AstraChat para carregar os funis.",
+        )
+    if t.tenant.crm_provider is not CRMProvider.CHATWOOT and account_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Selecione 'chatwoot' como CRM Nativo do cliente para carregar o Kanban do AstraChat.",
+        )
+
+    from src.crm.chatwoot import ChatwootConnector
+
+    connector = ChatwootConnector(
+        settings.chatwoot_base_url,
+        settings.chatwoot_api_token,
+        account_id=int(target_account_id),
+        client=getattr(st, "http_client", None),
+    )
+    try:
+        funnels = await connector.list_kanban_funnels()
+        try:
+            sequences = await connector.list_kanban_sequences()
+        except CRMError:
+            sequences = []
+    except CRMError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Não foi possível carregar funis do ChatCRM ({exc.message}).",
+        ) from exc
+    finally:
+        await connector.aclose()
+
+    return {
+        "tenant_id": tenant_id,
+        "account_id": int(target_account_id),
+        "funnels": funnels,
+        "sequences": sequences,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # System Prompt por cliente (Camada 1 somente leitura; Camadas 2 e 3 editáveis)
 # --------------------------------------------------------------------------- #
@@ -858,7 +916,11 @@ async def followup_status(request: Request, tenant_id: str | None = None) -> dic
 async def tenant_followup_board(request: Request, tenant_id: TenantId) -> dict[str, Any]:
     """Painel operacional de Follow-up do cliente: KPIs + Kanban por etapa + Tabela de leads (R5.2)."""
     _tenant_or_404(request, tenant_id)
-    return await _state(request).followup.get_tenant_board(tenant_id)
+    st = _state(request)
+    board = await st.followup.get_tenant_board(tenant_id)
+    scheduler = getattr(st, "followup_scheduler", None)
+    board["scheduler"] = scheduler.status() if scheduler is not None else {"running": False}
+    return board
 
 
 @router.get("/tenants/{tenant_id}/followup/{phone}/history")

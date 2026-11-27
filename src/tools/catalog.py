@@ -90,6 +90,10 @@ PRICE_SHOW_INSTRUCTION = (
     "Não arredonde, não some, não ofereça descontos além do retornado. "
     "Apresente apenas os itens retornados que correspondem à variante pedida pelo cliente "
     "(tamanho, modelo, modalidade etc.) e que estão disponíveis. "
+    "REGRA VISUAL OBRIGATÓRIA DE CARD: quando o item em estoque trouxer `formatted_card` (seja 1 item ou até 2 itens "
+    "comparados), COPIE EXATAMENTE o conteúdo de `formatted_card` no corpo da resposta (mantendo `*Título*`, subtítulo, "
+    "emojis ✅/☑️/❄️, combo 👉, preços 💵/💳 e parcelamento 👉), sem reescrever o item em texto corrido. "
+    "Mantenha cada card inteiro separado por linha em branco da introdução e da pergunta final. "
     "NUNCA invente preços ou descontos fora da tabela."
 )
 
@@ -196,7 +200,7 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
-def _derive_card_specs(item: CatalogItem, *, max_specs: int = 6) -> list[str]:
+def _derive_card_specs(item: CatalogItem, *, max_specs: int = 8) -> list[str]:
     """Extrai bullets curtos para card visual a partir de `item.specs` ou atributos/descrição."""
     if item.specs:
         return [s.strip() for s in item.specs if s.strip()][:max_specs]
