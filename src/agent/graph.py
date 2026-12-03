@@ -25,6 +25,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -553,6 +554,8 @@ class SalesAgentRunner:
                     updated_lead,
                     executed_tools=executed_tools,
                     handoff_requested=bool(final_state.get("human_handoff_requested")),
+                    user_text=batch.combined_text,
+                    reply_text=str(final_state.get("reply_text") or ""),
                 )
             await self._conv_store.save(updated_lead, updated_messages)
 
@@ -618,6 +621,340 @@ class SalesAgentRunner:
                 latency_ms=latency_ms,
             )
 
+    @staticmethod
+    def _extract_active_presented_item(
+        tenant: Any,
+        executed_tools: list[ToolResult],
+        user_text: str,
+        reply_text: str,
+    ) -> tuple[str, int] | None:
+        """Identifica o produto/serviço específico (+ valor em centavos) apresentado ou escolhido no turno (multi-nicho)."""
+        from decimal import Decimal
+
+        from src.tools.results import format_brl, normalize_text
+
+        norm_reply = normalize_text(reply_text or "")
+        norm_user = normalize_text(user_text or "")
+        has_price_in_reply = "r$" in (reply_text or "").lower()
+
+        raw_candidates: list[dict[str, Any]] = []
+        seen_norms: set[str] = set()
+
+        def _add_candidate(
+            title: str,
+            amount: Any,
+            *,
+            price_fmt: str | None = None,
+            cash_fmt: str | None = None,
+            priority: int = 2,
+        ) -> None:
+            clean = (title or "").strip()
+            if not clean or amount is None:
+                return
+            try:
+                cents = int(round(float(amount) * 100))
+            except (TypeError, ValueError):
+                return
+            if cents <= 0:
+                return
+            nrm = normalize_text(clean)
+            if not nrm or nrm in seen_norms:
+                return
+            seen_norms.add(nrm)
+            p_fmt = (price_fmt or "").strip() or format_brl(Decimal(cents) / Decimal(100))
+            raw_candidates.append(
+                {
+                    "title": clean,
+                    "cents": cents,
+                    "price_fmt": p_fmt,
+                    "cash_fmt": (cash_fmt or "").strip() or None,
+                    "norm": nrm,
+                    "priority": priority,
+                }
+            )
+
+        for res in executed_tools:
+            if res.ok and res.tool == "get_realtime_price" and isinstance(res.data, dict):
+                d = res.data
+                if d.get("in_stock", True) and d.get("price_available", True) and d.get("price") is not None:
+                    vname = str(d.get("variant") or "").strip()
+                    base_name = str(d.get("name") or "").strip()
+                    title = f"{base_name} ({vname})" if vname and vname.lower() not in base_name.lower() else base_name
+                    _add_candidate(
+                        title,
+                        d.get("price"),
+                        price_fmt=d.get("price_formatted"),
+                        cash_fmt=d.get("cash_price_formatted"),
+                        priority=3,
+                    )
+
+        for res in executed_tools:
+            if res.ok and res.tool == "search_catalog" and isinstance(res.data, dict):
+                for it in res.data.get("results") or []:
+                    if not isinstance(it, dict):
+                        continue
+                    if it.get("in_stock", True) and it.get("price_available", True) and it.get("price") is not None:
+                        _add_candidate(
+                            str(it.get("name") or ""),
+                            it.get("price"),
+                            price_fmt=it.get("price_formatted"),
+                            cash_fmt=it.get("cash_price_formatted"),
+                            priority=2,
+                        )
+
+        for item in tenant.catalog.items:
+            if not item.active or not item.in_stock:
+                continue
+            if item.price.amount is not None:
+                _add_candidate(
+                    item.name,
+                    item.price.amount,
+                    cash_fmt=format_brl(item.price.cash_amount) if item.price.cash_amount is not None else None,
+                    priority=1,
+                )
+            for v in item.variants:
+                if v.in_stock and v.price.amount is not None:
+                    _add_candidate(
+                        f"{item.name} - {v.name}",
+                        v.price.amount,
+                        cash_fmt=format_brl(v.price.cash_amount) if v.price.cash_amount is not None else None,
+                        priority=1,
+                    )
+
+        if not raw_candidates:
+            return None
+
+        def _price_hit(c: dict[str, Any], text: str) -> bool:
+            if not text:
+                return False
+            if c["price_fmt"] in text:
+                return True
+            if c["cash_fmt"] and c["cash_fmt"] in text:
+                return True
+            compact = text.replace("R$ ", "R$")
+            return c["price_fmt"].replace("R$ ", "R$") in compact
+
+        def _name_hit(c: dict[str, Any], norm_txt: str) -> bool:
+            if not norm_txt:
+                return False
+            if c["norm"] in norm_txt:
+                return True
+            tokens = [
+                tok
+                for tok in c["norm"].split()
+                if (len(tok) >= 4 or any(ch.isdigit() for ch in tok))
+                and tok not in ("combo", "para", "anos", "com", "sessoes", "sessao", "colchao")
+            ]
+            return len(tokens) >= 2 and sum(1 for tok in tokens if tok in norm_txt) >= min(3, len(tokens))
+
+        def _exact_narrow(cands: list[dict[str, Any]], norm_txt: str) -> list[dict[str, Any]]:
+            exacts = [c for c in cands if c["norm"] in norm_txt]
+            if not exacts:
+                return cands
+            maximal = [
+                c
+                for c in exacts
+                if not any(
+                    other is not c and c["norm"] in other["norm"] and len(other["norm"]) > len(c["norm"])
+                    for other in exacts
+                )
+            ]
+            return maximal or exacts
+
+        if has_price_in_reply:
+            strong_hits = [c for c in raw_candidates if _price_hit(c, reply_text) and _name_hit(c, norm_reply)]
+            if len(strong_hits) > 1:
+                strong_hits = _exact_narrow(strong_hits, norm_reply)
+            if len(strong_hits) == 1:
+                return strong_hits[0]["title"], strong_hits[0]["cents"]
+            if len(strong_hits) > 1:
+                user_narrowed = _exact_narrow([c for c in strong_hits if _name_hit(c, norm_user)], norm_user)
+                if len(user_narrowed) == 1:
+                    return user_narrowed[0]["title"], user_narrowed[0]["cents"]
+                top_prio = max(c["priority"] for c in strong_hits)
+                prio_hits = [c for c in strong_hits if c["priority"] == top_prio]
+                if len(prio_hits) == 1:
+                    return prio_hits[0]["title"], prio_hits[0]["cents"]
+                return None
+
+            tool_price_hits = [c for c in raw_candidates if c["priority"] >= 2 and _price_hit(c, reply_text)]
+            if len(tool_price_hits) == 1:
+                return tool_price_hits[0]["title"], tool_price_hits[0]["cents"]
+
+            cat_price_hits = [c for c in raw_candidates if _price_hit(c, reply_text)]
+            if len(cat_price_hits) == 1:
+                return cat_price_hits[0]["title"], cat_price_hits[0]["cents"]
+
+        direct_hits = [c for c in raw_candidates if c["priority"] == 3]
+        if len(direct_hits) == 1:
+            return direct_hits[0]["title"], direct_hits[0]["cents"]
+
+        confirm_signal = any(
+            k in f" {norm_user} "
+            for k in (
+                " quero ",
+                " prefiro ",
+                " escolho ",
+                " fico com ",
+                " vou querer ",
+                " pode ser ",
+                " fechar ",
+                " gostei d",
+                " melhor o ",
+                " melhor a ",
+                " trocar ",
+                " mudar para ",
+                " mudar pro ",
+            )
+        )
+        if confirm_signal:
+            user_matches = _exact_narrow([c for c in raw_candidates if _name_hit(c, norm_user)], norm_user)
+            if len(user_matches) == 1:
+                return user_matches[0]["title"], user_matches[0]["cents"]
+            reply_matches = _exact_narrow([c for c in raw_candidates if _name_hit(c, norm_reply)], norm_reply)
+            if len(reply_matches) == 1:
+                return reply_matches[0]["title"], reply_matches[0]["cents"]
+
+        return None
+
+    @staticmethod
+    async def _sync_turn_crm_notes(
+        crm: Any,
+        lead: LeadProfile,
+        *,
+        executed_tools: list[ToolResult],
+        user_text: str,
+        reply_text: str,
+        active_item: tuple[str, int] | None,
+        prev_active_title: str | None,
+    ) -> None:
+        """Grava notas privadas objetivas no CRM (Chatwoot/GHL) apenas quando surgem marcos ou fatos novos."""
+        if not hasattr(crm, "add_private_note"):
+            return
+        from decimal import Decimal
+
+        from src.tools.results import format_brl, normalize_text
+
+        try:
+            raw_noted = lead.attributes.get("_crm_noted_facts")
+            noted: dict[str, str] = json.loads(raw_noted) if raw_noted else {}
+            if not isinstance(noted, dict):
+                noted = {}
+        except Exception:  # noqa: BLE001
+            noted = {}
+
+        norm_u = f" {normalize_text(user_text or '')} "
+        attrs = lead.attributes or {}
+        facts: dict[str, str] = {}
+
+        # 1) Dor / necessidade clínica ou pessoal explícita
+        pain_bits: list[str] = []
+        if any(k in norm_u for k in ("dor na coluna", "dor nas costas", "problema na coluna", "lombar", "hernia")):
+            pain_bits.append("Cliente relatou problema/dor na coluna")
+        m_rel = re.search(
+            r"\b(?:para\s+(?:minha|meu|o|a)?\s*)?(filha|filho|crianca|criança|neta|neto|esposa|marido|mae|mãe|pai)\s+(?:de\s+)?(\d{1,2})\s*anos?\b",
+            user_text or "",
+            re.IGNORECASE,
+        )
+        if m_rel:
+            pain_bits.append(f"Atendimento para {m_rel.group(1).lower()} de {m_rel.group(2)} anos")
+        elif attrs.get("idade_paciente"):
+            pain_bits.append(f"Idade do paciente: {attrs['idade_paciente']}")
+        clinical_terms = [
+            lbl
+            for kw, lbl in (
+                ("tdah", "TDAH"),
+                ("autismo", "TEA/Autismo"),
+                (" tea ", "TEA"),
+                ("ansiedade", "ansiedade"),
+                ("depressao", "depressão"),
+                ("dificuldade escolar", "dificuldade escolar"),
+            )
+            if kw in norm_u
+        ]
+        if clinical_terms:
+            pain_bits.append(f"Demanda mencionada: {', '.join(clinical_terms)}")
+        if pain_bits:
+            facts["dor_necessidade"] = " | ".join(pain_bits)
+
+        # 2) Preferências e perfil comercial
+        pref_parts = [
+            f"{lbl}: {attrs[k]}"
+            for k, lbl in (
+                ("tamanho", "Medida"),
+                ("firmeza", "Firmeza"),
+                ("tecnologia", "Tecnologia"),
+                ("formato_cama", "Formato"),
+                ("publico", "Público"),
+                ("modalidade_interesse", "Modalidade"),
+                ("especialidade", "Especialidade"),
+            )
+            if attrs.get(k)
+        ]
+        if pref_parts:
+            facts["preferencias"] = ", ".join(pref_parts)
+
+        # 3) Bairro / localização e entrega
+        delivery_res = next(
+            (r for r in executed_tools if r.ok and r.tool == "get_delivery_info" and isinstance(r.data, dict)),
+            None,
+        )
+        if delivery_res is not None:
+            dd = delivery_res.data
+            place = dd.get("neighborhood") or dd.get("city") or attrs.get("bairro") or attrs.get("cidade")
+            fee = dd.get("fee_formatted") or ""
+            prazo = dd.get("lead_time_formatted") or ""
+            if place:
+                detail = " · ".join(x for x in (fee, prazo) if x)
+                facts["localizacao"] = f"Bairro/Local: {place}" + (f" ({detail})" if detail else "")
+        elif attrs.get("bairro") or attrs.get("cidade"):
+            place = ", ".join(x for x in (attrs.get("bairro"), attrs.get("cidade")) if x)
+            facts["localizacao"] = f"Mora em: {place}"
+
+        # 4) Interesse em produto/serviço (incluindo troca de opção!)
+        if active_item is not None:
+            title, cents = active_item
+            val_fmt = format_brl(Decimal(cents) / Decimal(100))
+            if prev_active_title and normalize_text(prev_active_title) != normalize_text(title):
+                facts["interesse_item"] = f"Trocou interesse de '{prev_active_title}' para '{title}' ({val_fmt})"
+            else:
+                facts["interesse_item"] = f"Interesse atual: {title} ({val_fmt})"
+
+        # 5) Agendamento confirmado
+        booking_res = next(
+            (r for r in executed_tools if r.ok and r.tool == "create_booking" and isinstance(r.data, dict)),
+            None,
+        )
+        if booking_res is not None:
+            bd = booking_res.data
+            slot_lbl = bd.get("label") or bd.get("slot_datetime") or bd.get("starts_at") or "confirmado"
+            svc_lbl = bd.get("service_name") or bd.get("service_id") or "Visita/Atendimento"
+            facts["agendamento"] = f"Agendamento confirmado ({svc_lbl}): {slot_lbl}"
+        elif lead.status is LeadStatus.VISIT_SCHEDULED and "agendamento" not in noted:
+            facts["agendamento"] = "Visita/horário confirmado na conversa"
+
+        # 6) Objeção ou desfecho
+        if attrs.get("_jev_conduct") == "break_objection":
+            facts["objecao"] = "Cliente mencionou objeção de valor/preço"
+        if attrs.get("followup_cancelled_reason") == "deferred_by_lead":
+            facts["desfecho"] = "Cliente informou que pretende retornar mais pra frente (follow-up desativado)"
+        elif lead.status in (LeadStatus.CLOSED_LOST, LeadStatus.CLOSED_NOT_FIT, LeadStatus.LOST):
+            reason = attrs.get("followup_cancelled_reason") or lead.status.value
+            facts["desfecho"] = f"Encerramento/Desqualificação: {reason}"
+
+        new_bullets: list[str] = []
+        for k, v in facts.items():
+            if noted.get(k) != v:
+                new_bullets.append(v)
+                noted[k] = v
+
+        if not new_bullets:
+            return
+
+        note_text = "📝 Resumo do Lead (Lobo AI):\n" + "\n".join(f"• {b}" for b in new_bullets)
+        await crm.add_private_note(lead, note_text)
+        lead.attributes["_crm_noted_facts"] = json.dumps(noted, ensure_ascii=False)
+
     async def _sync_turn_crm_kanban(
         self,
         tenant_id: str,
@@ -625,8 +962,10 @@ class SalesAgentRunner:
         *,
         executed_tools: list[ToolResult],
         handoff_requested: bool = False,
+        user_text: str = "",
+        reply_text: str = "",
     ) -> None:
-        """Sincroniza estágio, tags e itens do card no AstraChat Kanban ao fim do turno (opt-in e não-bloqueante)."""
+        """Sincroniza estágio, tags, itens (com troca automática) e notas executivas no CRM (Chatwoot ou GHL)."""
         is_sandbox = bool(
             lead.is_sandbox or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
         )
@@ -641,6 +980,18 @@ class SalesAgentRunner:
             return
 
         try:
+            prev_active_title: str | None = None
+            try:
+                raw_act = lead.attributes.get("_crm_kanban_active_item")
+                if raw_act:
+                    parsed_act = json.loads(raw_act)
+                    if isinstance(parsed_act, dict) and parsed_act.get("title"):
+                        prev_active_title = str(parsed_act["title"])
+            except Exception:  # noqa: BLE001
+                prev_active_title = None
+
+            active_item = self._extract_active_presented_item(tenant, executed_tools, user_text, reply_text)
+
             if lead.status in (LeadStatus.CLOSED_LOST, LeadStatus.CLOSED_NOT_FIT, LeadStatus.LOST):
                 close_reason = lead.attributes.get("followup_cancelled_reason") or lead.status.value
                 if hasattr(crm, "add_tags"):
@@ -652,6 +1003,15 @@ class SalesAgentRunner:
                         lead_status="lost",
                         close_reason=close_reason,
                     )
+                await self._sync_turn_crm_notes(
+                    crm,
+                    lead,
+                    executed_tools=executed_tools,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    active_item=active_item,
+                    prev_active_title=prev_active_title,
+                )
                 return
 
             if lead.status is LeadStatus.VISIT_SCHEDULED:
@@ -659,12 +1019,24 @@ class SalesAgentRunner:
                     await crm.add_tags(lead, [StandardTag.VISIT_SCHEDULED, StandardTag.NO_FOLLOWUP])
                 if hasattr(crm, "sync_lead_kanban_stage"):
                     await crm.sync_lead_kanban_stage(lead, "visit_scheduled")
+                if active_item is not None and getattr(crm, "sync_items_to_card", True) and hasattr(crm, "add_card_item"):
+                    await crm.add_card_item(lead, title=active_item[0], value_cents=active_item[1], quantity=1)
+                await self._sync_turn_crm_notes(
+                    crm,
+                    lead,
+                    executed_tools=executed_tools,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    active_item=active_item,
+                    prev_active_title=prev_active_title,
+                )
                 return
 
             if handoff_requested or lead.status is LeadStatus.HUMAN_HANDOFF:
-                # HandoffService já sincroniza `hot_closer` e cria tarefa quando acionado; garante sincronia se veio via fallback
                 if hasattr(crm, "sync_lead_kanban_stage"):
                     await crm.sync_lead_kanban_stage(lead, "hot_closer")
+                if active_item is not None and getattr(crm, "sync_items_to_card", True) and hasattr(crm, "add_card_item"):
+                    await crm.add_card_item(lead, title=active_item[0], value_cents=active_item[1], quantity=1)
                 return
 
             if lead.attributes.get("followup_cancelled") == "true" and hasattr(crm, "add_tags"):
@@ -673,36 +1045,39 @@ class SalesAgentRunner:
             if lead.status is LeadStatus.QUALIFIED:
                 if hasattr(crm, "sync_lead_kanban_stage"):
                     await crm.sync_lead_kanban_stage(lead, "qualifying")
-                if getattr(crm, "sync_items_to_card", True) and hasattr(crm, "add_card_item"):
-                    for res in executed_tools:
-                        if not res.ok or not isinstance(res.data, dict):
-                            continue
-                        items_pool: list[dict[str, Any]] = []
-                        if res.tool == "get_realtime_price":
-                            items_pool.append(res.data)
-                        elif res.tool == "search_catalog" and not res.data.get("featured_fallback"):
-                            raw_results = res.data.get("results") or []
-                            if len(raw_results) == 1 and isinstance(raw_results[0], dict):
-                                items_pool.append(raw_results[0])
-                        for it in items_pool:
-                            if it.get("in_stock", True) and it.get("price_available", True) and it.get("price") is not None:
-                                title = str(it.get("name") or "").strip()
-                                try:
-                                    cents = int(round(float(it["price"]) * 100))
-                                except (TypeError, ValueError):
-                                    cents = 0
-                                if title and cents > 0:
-                                    await crm.add_card_item(lead, title=title, value_cents=cents, quantity=1)
+                if active_item is not None and getattr(crm, "sync_items_to_card", True) and hasattr(crm, "add_card_item"):
+                    await crm.add_card_item(lead, title=active_item[0], value_cents=active_item[1], quantity=1)
+                await self._sync_turn_crm_notes(
+                    crm,
+                    lead,
+                    executed_tools=executed_tools,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    active_item=active_item,
+                    prev_active_title=prev_active_title,
+                )
                 return
 
-            if lead.status is LeadStatus.IN_PROGRESS and hasattr(crm, "sync_lead_kanban_stage"):
-                attrs = lead.attributes or {}
-                has_need = any(
-                    attrs.get(k)
-                    for k in ("tamanho", "tecnologia", "firmeza", "especialidade", "modalidade_interesse", "publico")
+            if lead.status is LeadStatus.IN_PROGRESS:
+                if hasattr(crm, "sync_lead_kanban_stage"):
+                    attrs = lead.attributes or {}
+                    has_need = any(
+                        attrs.get(k)
+                        for k in ("tamanho", "tecnologia", "firmeza", "especialidade", "modalidade_interesse", "publico")
+                    )
+                    stage_key = "qualifying" if (lead.name and has_need) else "new_lead"
+                    await crm.sync_lead_kanban_stage(lead, stage_key)
+                if active_item is not None and getattr(crm, "sync_items_to_card", True) and hasattr(crm, "add_card_item"):
+                    await crm.add_card_item(lead, title=active_item[0], value_cents=active_item[1], quantity=1)
+                await self._sync_turn_crm_notes(
+                    crm,
+                    lead,
+                    executed_tools=executed_tools,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    active_item=active_item,
+                    prev_active_title=prev_active_title,
                 )
-                stage_key = "qualifying" if (lead.name and has_need) else "new_lead"
-                await crm.sync_lead_kanban_stage(lead, stage_key)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Falha não-crítica ao sincronizar CRM Kanban no turno tenant=%s (%s)",

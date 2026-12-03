@@ -201,9 +201,18 @@ class ChatwootConnector(CRMConnector):
         if StandardTag.HUMAN_HANDOFF.value in (data.get("labels") or []):
             return True
         if self.assignee_means_human:
-            assignee = (data.get("meta") or {}).get("assignee") or {}
-            assignee_id = assignee.get("id")
-            if assignee_id is not None and int(assignee_id) not in self.bot_agent_ids:
+            meta_assignee = (data.get("meta") or {}).get("assignee") or {}
+            top_assignee = data.get("assignee") if isinstance(data.get("assignee"), dict) else {}
+            assignee_id = (
+                meta_assignee.get("id")
+                if isinstance(meta_assignee, dict) and meta_assignee.get("id") is not None
+                else (
+                    top_assignee.get("id")
+                    if top_assignee.get("id") is not None
+                    else data.get("assignee_id")
+                )
+            )
+            if assignee_id is not None and str(assignee_id).isdigit() and int(assignee_id) not in self.bot_agent_ids:
                 return True
         return False
 
@@ -404,14 +413,35 @@ class ChatwootConnector(CRMConnector):
         title: str,
         value_cents: int,
         quantity: int = 1,
+        replace_existing: bool = True,
     ) -> None:
-        """Anexa item de interesse com valor em centavos ao card, com deduplicação por título."""
+        """Anexa ou substitui o item de interesse (com valor em centavos) no card Kanban.
+
+        Se o lead escolher outro produto/serviço com certeza, edita (`PATCH`) ou apaga (`DELETE`)
+        o item anterior antes de inserir o novo, evitando soma duplicada de itens antigos no card.
+        """
         if not self._can_write_kanban(lead) or not self.sync_items_to_card:
             return
         clean_title = (title or "").strip()[:160]
         if not clean_title or int(value_cents) < 0:
             return
         norm_title = re.sub(r"\s+", " ", clean_title.lower())
+        qty = max(1, int(quantity))
+        val_int = int(value_cents)
+
+        prev_active: dict[str, Any] = {}
+        try:
+            raw_act = lead.attributes.get("_crm_kanban_active_item")
+            if raw_act:
+                parsed = json.loads(raw_act)
+                if isinstance(parsed, dict):
+                    prev_active = parsed
+        except Exception:  # noqa: BLE001
+            prev_active = {}
+
+        if prev_active.get("norm") == norm_title and int(prev_active.get("value_cents") or -1) == val_int:
+            return
+
         try:
             raw_items = lead.attributes.get("_crm_kanban_items")
             existing_items: list[str] = json.loads(raw_items) if raw_items else []
@@ -419,24 +449,77 @@ class ChatwootConnector(CRMConnector):
                 existing_items = []
         except Exception:  # noqa: BLE001
             existing_items = []
-        if norm_title in existing_items:
+        if not replace_existing and norm_title in existing_items:
             return
 
         try:
             card_id = await self.ensure_kanban_card(lead, stage_key="qualifying")
             if not card_id:
                 return
-            await self._request(
-                "POST",
-                self._p(f"/kanban/cards/{card_id}/items"),
-                lead=lead,
-                json={
-                    "title": clean_title,
-                    "value": int(value_cents),
-                    "quantity": max(1, int(quantity)),
-                },
+
+            payload = {"title": clean_title, "value": val_int, "quantity": qty}
+            prev_item_id = str(prev_active.get("id") or "").strip()
+
+            # Se havia outro produto/serviço ativo mas o ID não estava em cache, tenta localizar no card
+            if replace_existing and prev_active and not prev_item_id and lead.crm_conversation_id:
+                try:
+                    card_obj = await self.get_card_for_conversation(lead.crm_conversation_id)
+                    card_items = (card_obj or {}).get("items") or []
+                    for ci in card_items if isinstance(card_items, list) else []:
+                        if isinstance(ci, dict) and ci.get("id") is not None:
+                            ci_norm = re.sub(r"\s+", " ", str(ci.get("title") or "").strip().lower())
+                            if ci_norm == prev_active.get("norm"):
+                                prev_item_id = str(ci["id"])
+                                break
+                except Exception:  # noqa: BLE001
+                    prev_item_id = ""
+
+            new_item_id = ""
+            updated_in_place = False
+            if replace_existing and prev_item_id:
+                try:
+                    patched = _kanban_data(
+                        await self._request(
+                            "PATCH",
+                            self._p(f"/kanban/cards/{card_id}/items/{prev_item_id}"),
+                            lead=lead,
+                            json=payload,
+                        )
+                    )
+                    if isinstance(patched, dict) and patched.get("id") is not None:
+                        new_item_id = str(patched["id"])
+                    else:
+                        new_item_id = prev_item_id
+                    updated_in_place = True
+                except CRMError:
+                    # Endpoint sem PATCH -> apaga item anterior e cria o novo logo abaixo
+                    try:
+                        await self._request(
+                            "DELETE",
+                            self._p(f"/kanban/cards/{card_id}/items/{prev_item_id}"),
+                            lead=lead,
+                        )
+                    except CRMError:
+                        pass
+
+            if not updated_in_place:
+                created = _kanban_data(
+                    await self._request(
+                        "POST",
+                        self._p(f"/kanban/cards/{card_id}/items"),
+                        lead=lead,
+                        json=payload,
+                    )
+                )
+                if isinstance(created, dict) and created.get("id") is not None:
+                    new_item_id = str(created["id"])
+
+            lead.attributes["_crm_kanban_active_item"] = json.dumps(
+                {"id": new_item_id, "title": clean_title, "norm": norm_title, "value_cents": val_int},
+                ensure_ascii=False,
             )
-            existing_items.append(norm_title)
+            if norm_title not in existing_items:
+                existing_items.append(norm_title)
             lead.attributes["_crm_kanban_items"] = json.dumps(existing_items[-30:], ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning(

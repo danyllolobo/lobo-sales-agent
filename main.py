@@ -211,6 +211,7 @@ def create_app(
             buffer=buffer,
             llm=llm,
             settings=settings,
+            check_crm_human_active=True,
             sandbox=sandbox,
             http_client=app.state.http_client,
         )

@@ -356,8 +356,10 @@ class HandoffService:
 
         allow_sandbox_crm = bool(
             tenant_data is not None
-            and tenant_data.crm.chatwoot is not None
-            and tenant_data.crm.chatwoot.allow_crm_in_sandbox
+            and (
+                (tenant_data.crm.chatwoot is not None and tenant_data.crm.chatwoot.allow_crm_in_sandbox)
+                or (tenant_data.crm.ghl is not None and tenant_data.crm.ghl.allow_crm_in_sandbox)
+            )
         )
 
         if is_sandbox and not allow_sandbox_crm:

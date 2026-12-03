@@ -1802,8 +1802,19 @@ class AgentNodes:
         tenant_id = state["tenant_id"]
         batch: MessageBatch | None = state.get("batch")
 
-        # 1. Verifica pausa local no LeadProfile
-        if lead.ai_paused or lead.has_tag(StandardTag.HUMAN_HANDOFF):
+        tenant = self._store.get(tenant_id)
+        if (
+            (batch is not None and batch.is_sandbox)
+            or lead.is_sandbox
+            or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
+        ):
+            lead.is_sandbox = True
+            lead.attributes["is_sandbox"] = "true"
+
+        paused_by_crm_assignee = lead.attributes.get("_paused_by_crm_assignee") == "true"
+
+        # 1. Verifica pausa local no LeadProfile (exceto se pausado apenas por atribuição no CRM, que revalida abaixo)
+        if (lead.ai_paused or lead.has_tag(StandardTag.HUMAN_HANDOFF)) and not paused_by_crm_assignee:
             logger.info("IA silenciada (lead.ai_paused) %s", lead.log_context())
             return {
                 "silenced": True,
@@ -1818,6 +1829,7 @@ class AgentNodes:
             try:
                 if await self._pause.is_paused(tenant_id, lead.phone):
                     lead.mark_human_handoff()
+                    lead.attributes.pop("_paused_by_crm_assignee", None)
                     logger.info("IA silenciada (AIPauseRegistry) %s", lead.log_context())
                     return {
                         "silenced": True,
@@ -1829,18 +1841,23 @@ class AgentNodes:
             except LoboError as exc:
                 logger.warning("Falha ao consultar AIPauseRegistry (%s), prosseguindo com cautela", exc.message)
 
-        tenant = self._store.get(tenant_id)
-        if batch.is_sandbox or lead.is_sandbox or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim"):
-            lead.is_sandbox = True
-            lead.attributes["is_sandbox"] = "true"
-
-        # 3. Opcionalmente verifica no CRM se há humano ativo (respeitando assignee_means_human, bloqueado em Sandbox)
-        if self._check_crm_human and not lead.is_sandbox:
+        # 3. Verifica no CRM (Chatwoot / GHL) se há atendente humano atribuído ou tag de handoff
+        #    Funciona também em Sandbox quando `allow_crm_in_sandbox=True` está habilitado na conta de teste.
+        try:
+            crm = self._crm_resolver(tenant)
+        except Exception:  # noqa: BLE001
+            crm = None
+        should_check_crm = bool(
+            crm is not None
+            and (self._check_crm_human or getattr(crm, "assignee_means_human", False) or paused_by_crm_assignee)
+            and (not lead.is_sandbox or getattr(crm, "allow_crm_in_sandbox", False))
+        )
+        if should_check_crm:
             try:
-                crm = self._crm_resolver(tenant)
-                if crm is not None and await crm.is_human_active(lead):
-                    lead.mark_human_handoff()
-                    logger.info("IA silenciada (CRM human_active) %s", lead.log_context())
+                if await crm.is_human_active(lead):
+                    lead.human_active = True
+                    lead.attributes["_paused_by_crm_assignee"] = "true"
+                    logger.info("IA silenciada (CRM human_active / assignee) %s", lead.log_context())
                     return {
                         "silenced": True,
                         "silence_reason": "crm_human_active",
@@ -1848,8 +1865,24 @@ class AgentNodes:
                         "reply_text": None,
                         "outgoing_message": None,
                     }
+                if paused_by_crm_assignee:
+                    # Atendente desatribuiu a conversa no CRM -> IA retoma automaticamente
+                    lead.human_active = False
+                    lead.attributes.pop("_paused_by_crm_assignee", None)
+                    logger.info("Atendente removido no CRM — IA retomada %s", lead.log_context())
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Não foi possível consultar is_human_active no CRM: %s", type(exc).__name__)
+                if paused_by_crm_assignee:
+                    return {
+                        "silenced": True,
+                        "silence_reason": "crm_human_active",
+                        "current_stage": ConversationStage.SILENCED,
+                        "reply_text": None,
+                        "outgoing_message": None,
+                    }
+        elif paused_by_crm_assignee:
+            lead.human_active = False
+            lead.attributes.pop("_paused_by_crm_assignee", None)
 
         # 4. Atualiza metadados do lead a partir do lote e identifica Lead Novo vs. Lead Recorrente
         if lead.status is LeadStatus.NURTURING:

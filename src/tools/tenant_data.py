@@ -364,6 +364,37 @@ class GHLTenantConfig(_Strict):
     location_setting: str = Field(default="ghl_vizzu_location_id", pattern=r"^ghl_[a-z0-9_]*_location_id$")
     location_id: str | None = None
     handoff_user_id: str | None = None
+    # True: contato atribuído a usuário humano no GHL (`assignedTo`) pausa a IA
+    assignee_means_human: bool = False
+    bot_user_ids: list[str] = Field(default_factory=list)
+    # --- Integração Nativa GHL Pipelines / Kanban (100% opt-in por tenant) ---
+    kanban_enabled: bool = False
+    kanban_funnel_id: str | None = None
+    kanban_stage_map: dict[str, str] = Field(default_factory=dict)
+    nurturing_sequence_id: str | None = None
+    sync_items_to_card: bool = True
+    create_closer_task_on_handoff: bool = True
+    # Permite sincronizar CRM/Pipeline mesmo durante testes em Modo Sandbox (use apenas em contas de teste!)
+    allow_crm_in_sandbox: bool = False
+
+    @field_validator("kanban_stage_map", mode="before")
+    @classmethod
+    def _clean_ghl_stage_map(cls, value: Any) -> dict[str, str]:
+        if value is None or value == "":
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("kanban_stage_map deve ser um dicionário")
+        cleaned: dict[str, str] = {}
+        allowed = set(KANBAN_STAGE_KEYS)
+        for raw_k, raw_v in value.items():
+            key = str(raw_k).strip()
+            if key not in allowed:
+                raise ValueError(f"chave inválida em kanban_stage_map: {key!r}")
+            val = str(raw_v).strip() if raw_v is not None else ""
+            if not val:
+                continue
+            cleaned[key] = val
+        return cleaned
 
 
 class CRMSettings(_Strict):

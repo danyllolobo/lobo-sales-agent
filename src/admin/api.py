@@ -206,6 +206,8 @@ def _tenant_summary(t: TenantData) -> dict[str, Any]:
         "sales_intensity": t.tenant.sales_intensity,
         "effective_sales_intensity": effective_sales_intensity(t.tenant),
         "agent_greeting_role": t.tenant.agent_greeting_role,
+        "agent_name": t.tenant.agent_name,
+        "agent_gender": t.tenant.agent_gender,
         "effective_greeting_role": effective_greeting_role(t.tenant),
         "card_style": t.catalog.card_style,
         "effective_card_style": effective_card_style(t.catalog, t.tenant.segment),
@@ -558,12 +560,67 @@ async def catalog_media_delete(
 async def crm_kanban_discover(
     request: Request,
     tenant_id: TenantId,
+    provider: str | None = None,
     account_id: int | None = None,
+    location_id: str | None = None,
+    token_setting: str | None = None,
+    location_setting: str | None = None,
 ) -> dict[str, Any]:
-    """Consulta funis, etapas e sequências do AstraChat Kanban na conta ChatCRM do tenant."""
+    """Consulta funis/pipelines, etapas e sequências/workflows do CRM (Chatwoot/AstraChat ou GoHighLevel)."""
     t = _tenant_or_404(request, tenant_id)
     st = _state(request)
     settings = st.settings
+    eff_provider = (provider or t.tenant.crm_provider.value or "").strip().lower()
+
+    if eff_provider == CRMProvider.GHL.value:
+        from pydantic import SecretStr
+
+        from src.crm.ghl import GHLConnector
+
+        cfg_ghl = t.crm.ghl
+        tok_field = (token_setting or (cfg_ghl.token_setting if cfg_ghl else "") or "ghl_vizzu_api_token").strip()
+        loc_field = (location_setting or (cfg_ghl.location_setting if cfg_ghl else "") or "ghl_vizzu_location_id").strip()
+        if not (tok_field.startswith("ghl_") and tok_field.endswith("_token")):
+            raise HTTPException(status_code=422, detail="Campo de token GHL inválido (use padrão ghl_*_token).")
+        if not (loc_field.startswith("ghl_") and loc_field.endswith("_location_id")):
+            raise HTTPException(status_code=422, detail="Campo de location GHL inválido (use padrão ghl_*_location_id).")
+
+        token = getattr(settings, tok_field, None)
+        eff_location = (
+            (location_id or "").strip()
+            or (getattr(settings, loc_field, None) or "").strip()
+            or ((cfg_ghl.location_id if cfg_ghl else "") or "").strip()
+        )
+        if not isinstance(token, SecretStr) or not eff_location:
+            raise HTTPException(
+                status_code=400,
+                detail=f"GHL não configurado no servidor (defina {tok_field.upper()} e {loc_field.upper()} no .env ou informe location_id).",
+            )
+        ghl_conn = GHLConnector(token, eff_location, client=getattr(st, "http_client", None))
+        try:
+            funnels = await ghl_conn.list_kanban_funnels()
+            sequences = await ghl_conn.list_kanban_sequences()
+        except CRMError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Não foi possível carregar pipelines do GoHighLevel ({exc.message}).",
+            ) from exc
+        finally:
+            await ghl_conn.aclose()
+        return {
+            "tenant_id": tenant_id,
+            "provider": CRMProvider.GHL.value,
+            "location_id": eff_location,
+            "funnels": funnels,
+            "sequences": sequences,
+        }
+
+    if eff_provider != CRMProvider.CHATWOOT.value:
+        raise HTTPException(
+            status_code=422,
+            detail="Selecione 'chatwoot' ou 'ghl' como CRM Nativo do cliente para carregar funis/pipelines.",
+        )
+
     if not settings.chatwoot_enabled or settings.chatwoot_api_token is None or not settings.chatwoot_base_url:
         raise HTTPException(
             status_code=400,
@@ -574,11 +631,6 @@ async def crm_kanban_discover(
         raise HTTPException(
             status_code=422,
             detail="Informe um account_id válido do ChatCRM/AstraChat para carregar os funis.",
-        )
-    if t.tenant.crm_provider is not CRMProvider.CHATWOOT and account_id is None:
-        raise HTTPException(
-            status_code=422,
-            detail="Selecione 'chatwoot' como CRM Nativo do cliente para carregar o Kanban do AstraChat.",
         )
 
     from src.crm.chatwoot import ChatwootConnector
@@ -605,6 +657,7 @@ async def crm_kanban_discover(
 
     return {
         "tenant_id": tenant_id,
+        "provider": CRMProvider.CHATWOOT.value,
         "account_id": int(target_account_id),
         "funnels": funnels,
         "sequences": sequences,

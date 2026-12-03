@@ -80,7 +80,21 @@ def create_crm(
                 f"GHL: defina {cfg_ghl.token_setting.upper()} e {cfg_ghl.location_setting.upper()} no .env",
                 tenant_id=tenant.tenant_id,
             )
-        return GHLConnector(token, str(location), handoff_user_id=cfg_ghl.handoff_user_id, client=client)
+        return GHLConnector(
+            token,
+            str(location),
+            handoff_user_id=cfg_ghl.handoff_user_id,
+            assignee_means_human=cfg_ghl.assignee_means_human,
+            bot_user_ids=cfg_ghl.bot_user_ids,
+            kanban_enabled=cfg_ghl.kanban_enabled,
+            kanban_funnel_id=cfg_ghl.kanban_funnel_id,
+            kanban_stage_map=cfg_ghl.kanban_stage_map,
+            nurturing_sequence_id=cfg_ghl.nurturing_sequence_id,
+            sync_items_to_card=cfg_ghl.sync_items_to_card,
+            create_closer_task_on_handoff=cfg_ghl.create_closer_task_on_handoff,
+            allow_crm_in_sandbox=cfg_ghl.allow_crm_in_sandbox,
+            client=client,
+        )
 
     raise ConfigurationError(f"CRM não suportado: {provider.value}", tenant_id=tenant.tenant_id)
 

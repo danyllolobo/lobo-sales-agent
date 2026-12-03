@@ -732,6 +732,33 @@ class FollowUpService:
                 skipped.append({"tenant_id": lead.tenant_id, "phone": mask_phone(lead.phone), "reason": "ai_paused"})
                 continue
 
+            if self._crm_resolver is not None:
+                is_sb = bool(
+                    lead.is_sandbox
+                    or str(lead.attributes.get("is_sandbox") or "").lower() in ("true", "1", "sim")
+                )
+                try:
+                    fu_crm = self._crm_resolver(tenant)
+                except Exception:  # noqa: BLE001
+                    fu_crm = None
+                if (
+                    fu_crm is not None
+                    and getattr(fu_crm, "assignee_means_human", False)
+                    and (not is_sb or getattr(fu_crm, "allow_crm_in_sandbox", False))
+                ):
+                    try:
+                        if await fu_crm.is_human_active(lead):
+                            skipped.append(
+                                {
+                                    "tenant_id": lead.tenant_id,
+                                    "phone": mask_phone(lead.phone),
+                                    "reason": "crm_human_active",
+                                }
+                            )
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+
             if lead.attributes.get("followup_paused") == "true":
                 skipped.append(
                     {

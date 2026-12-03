@@ -26,6 +26,11 @@
     ["pro", "Plano Pro Vendas — R$ 1.690/mês (até 2.500 conversas · Follow-up + CRM)"],
     ["enterprise", "Escala Enterprise — R$ 2.990/mês (até 6.000 conversas · Multi-Filial + ERP)"],
   ];
+  const AGENT_GENDER_OPTIONS = [
+    ["neutral", "Neutro / Equipe"],
+    ["female", "Feminino (consultora / ela)"],
+    ["male", "Masculino (consultor / ele)"],
+  ];
   const PLAN_SPECS = {
     starter: {
       name: "Plano Essencial",
@@ -1453,13 +1458,6 @@
           return;
         }
         const t = d.tenant;
-        const cw = d.crm?.chatwoot || {};
-        const kbCache = S.kanbanDiscover[t.tenant_id] || null;
-        const kbFunnels = Array.isArray(kbCache?.funnels) ? kbCache.funnels : [];
-        const kbSeqs = Array.isArray(kbCache?.sequences) ? kbCache.sequences : [];
-        const activeFunnel = kbFunnels.find((f) => Number(f.id) === Number(cw.kanban_funnel_id)) || kbFunnels[0] || null;
-        const funnelStages = Array.isArray(activeFunnel?.stages) ? activeFunnel.stages : [];
-        const stageMap = cw.kanban_stage_map || {};
         const kbStageDefs = [
           ["new_lead", "Novo Lead"],
           ["qualifying", "Qualificação"],
@@ -1470,53 +1468,66 @@
           ["lost", "Perdido"],
           ["won", "Ganho (opcional)"],
         ];
-        const kbFunnelCtrl = kbFunnels.length
-          ? `<select data-act="kanban-funnel" data-path="crm.chatwoot.kanban_funnel_id" data-type="int?">
-              <option value="">— Selecione um funil —</option>
-              ${kbFunnels.map((f) => `<option value="${esc(f.id)}" ${Number(cw.kanban_funnel_id) === Number(f.id) ? "selected" : ""}>${esc(f.name || `Funil #${f.id}`)} (${(f.stages || []).length} etapas)</option>`).join("")}
-            </select>`
-          : inp("crm.chatwoot.kanban_funnel_id", "int?", 'type="number" min="1" placeholder="Clique em Carregar Funis"');
-        const kbSeqCtrl = kbSeqs.length
-          ? `<select data-path="crm.chatwoot.nurturing_sequence_id" data-type="int?">
-              <option value="">— Nenhuma sequência —</option>
-              ${kbSeqs.map((sq) => `<option value="${esc(sq.id)}" ${Number(cw.nurturing_sequence_id) === Number(sq.id) ? "selected" : ""}>${esc(sq.name || `Sequência #${sq.id}`)}</option>`).join("")}
-            </select>`
-          : inp("crm.chatwoot.nurturing_sequence_id", "int?", 'type="number" min="1" placeholder="opcional"');
-        const kbStageGrid = kbStageDefs.map(([k, lbl]) => {
-          const curVal = stageMap[k] ?? "";
-          const ctrl = funnelStages.length
-            ? `<select data-act="kanban-stage" data-stage-key="${esc(k)}">
-                <option value="">— Não mapear —</option>
-                ${funnelStages.map((st) => `<option value="${esc(st.id)}" ${Number(curVal) === Number(st.id) ? "selected" : ""}>${esc(st.name || `Etapa #${st.id}`)}</option>`).join("")}
+        const buildKanbanPanel = (prov, cfgObj) => {
+          const isGhl = prov === "ghl";
+          const pfx = isGhl ? "crm.ghl" : "crm.chatwoot";
+          const cacheKey = `${t.tenant_id}:${prov}`;
+          const kbCache = S.kanbanDiscover[cacheKey] || (prov === "chatwoot" ? S.kanbanDiscover[t.tenant_id] : null) || null;
+          const kbFunnels = Array.isArray(kbCache?.funnels) ? kbCache.funnels : [];
+          const kbSeqs = Array.isArray(kbCache?.sequences) ? kbCache.sequences : [];
+          const eqId = (a, b) => a != null && b != null && String(a) !== "" && String(a) === String(b);
+          const activeFunnel = kbFunnels.find((f) => eqId(f.id, cfgObj.kanban_funnel_id)) || kbFunnels[0] || null;
+          const funnelStages = Array.isArray(activeFunnel?.stages) ? activeFunnel.stages : [];
+          const stageMap = cfgObj.kanban_stage_map || {};
+          const idType = isGhl ? "str?" : "int?";
+          const kbFunnelCtrl = kbFunnels.length
+            ? `<select data-act="kanban-funnel" data-crm-prov="${prov}" data-path="${pfx}.kanban_funnel_id" data-type="${idType}">
+                <option value="">— Selecione ${isGhl ? "um pipeline" : "um funil"} —</option>
+                ${kbFunnels.map((f) => `<option value="${esc(f.id)}" ${eqId(cfgObj.kanban_funnel_id, f.id) ? "selected" : ""}>${esc(f.name || `Funil #${f.id}`)} (${(f.stages || []).length} etapas)</option>`).join("")}
               </select>`
-            : `<input type="number" min="1" data-act="kanban-stage" data-stage-key="${esc(k)}" value="${esc(curVal)}" placeholder="ID etapa">`;
-          return field(lbl, ctrl);
-        }).join("");
-        const kbPanelHtml = `
-        <div class="subcard" style="margin-top:14px;padding:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-elev,rgba(255,255,255,.02))">
-          <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-            <label class="check" style="font-weight:600">
-              <input type="checkbox" data-act="kanban-toggle" data-path="crm.chatwoot.kanban_enabled" data-type="bool" ${cw.kanban_enabled ? "checked" : ""}>
-              Sincronizar Kanban AstraChat automaticamente
-            </label>
-            <button type="button" class="btn btn-sm" data-act="discover-kanban">${ico("refresh")}Carregar Funis do ChatCRM</button>
-          </div>
-          <p class="muted small" style="margin:6px 0 0">Opt-in por cliente: quando desligado, nenhuma movimentação de card é feita no Kanban (ideal para contas em espelhamento).</p>
-          ${(cw.kanban_enabled || kbCache) ? `
-          <div class="form-grid cols-2" style="margin-top:12px">
-            ${field("Funil no ChatCRM", kbFunnelCtrl)}
-            ${field("Sequência de Nutrição (opcional)", kbSeqCtrl, "Inscreve o card automaticamente ao entrar em Nutrição.")}
-          </div>
-          <div class="form-grid cols-4" style="margin-top:10px">
-            ${kbStageGrid}
-          </div>
-          <div class="chips" style="margin-top:10px">
-            ${chk("crm.chatwoot.sync_items_to_card", "Anexar produto e valor (R$) ao card")}
-            ${chk("crm.chatwoot.create_closer_task_on_handoff", "Criar tarefa para o closer no handoff")}
-            ${chk("crm.chatwoot.allow_crm_in_sandbox", "Permitir sincronizar CRM/Kanban durante testes em Sandbox (somente contas de teste)")}
-          </div>
-          ${cw.allow_crm_in_sandbox ? `<p class="small" style="margin:6px 0 0;color:var(--warn,#f59e0b)">⚠️ Modo teste ativo: cards e tags serão atualizados no ChatCRM mesmo com Sandbox ligado. Desative antes de apontar para uma conta de cliente oficial.</p>` : ""}` : ""}
-        </div>`;
+            : inp(`${pfx}.kanban_funnel_id`, idType, isGhl ? 'placeholder="Clique em Carregar Pipelines"' : 'type="number" min="1" placeholder="Clique em Carregar Funis"');
+          const kbSeqCtrl = kbSeqs.length
+            ? `<select data-path="${pfx}.nurturing_sequence_id" data-type="${idType}">
+                <option value="">— ${isGhl ? "Nenhum workflow" : "Nenhuma sequência"} —</option>
+                ${kbSeqs.map((sq) => `<option value="${esc(sq.id)}" ${eqId(cfgObj.nurturing_sequence_id, sq.id) ? "selected" : ""}>${esc(sq.name || `ID ${sq.id}`)}</option>`).join("")}
+              </select>`
+            : inp(`${pfx}.nurturing_sequence_id`, idType, isGhl ? 'placeholder="Workflow ID (opcional)"' : 'type="number" min="1" placeholder="opcional"');
+          const kbStageGrid = kbStageDefs.map(([k, lbl]) => {
+            const curVal = stageMap[k] ?? "";
+            const ctrl = funnelStages.length
+              ? `<select data-act="kanban-stage" data-crm-prov="${prov}" data-stage-key="${esc(k)}">
+                  <option value="">— Não mapear —</option>
+                  ${funnelStages.map((st) => `<option value="${esc(st.id)}" ${eqId(curVal, st.id) ? "selected" : ""}>${esc(st.name || `Etapa ${st.id}`)}</option>`).join("")}
+                </select>`
+              : `<input ${isGhl ? 'type="text"' : 'type="number" min="1"'} data-act="kanban-stage" data-crm-prov="${prov}" data-stage-key="${esc(k)}" value="${esc(curVal)}" placeholder="ID etapa">`;
+            return field(lbl, ctrl);
+          }).join("");
+          return `
+          <div class="subcard" style="margin-top:14px;padding:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-elev,rgba(255,255,255,.02))">
+            <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+              <label class="check" style="font-weight:600">
+                <input type="checkbox" data-act="kanban-toggle" data-crm-prov="${prov}" data-path="${pfx}.kanban_enabled" data-type="bool" ${cfgObj.kanban_enabled ? "checked" : ""}>
+                ${isGhl ? "Sincronizar Pipelines / Oportunidades no GoHighLevel automaticamente" : "Sincronizar Kanban AstraChat automaticamente"}
+              </label>
+              <button type="button" class="btn btn-sm" data-act="discover-kanban" data-crm-prov="${prov}">${ico("refresh")}${isGhl ? "Carregar Pipelines do GHL" : "Carregar Funis do ChatCRM"}</button>
+            </div>
+            <p class="muted small" style="margin:6px 0 0">Opt-in por cliente: quando desligado, nenhuma movimentação de card/oportunidade ou nota automática é enviada ao CRM.</p>
+            ${(cfgObj.kanban_enabled || kbCache) ? `
+            <div class="form-grid cols-2" style="margin-top:12px">
+              ${field(isGhl ? "Pipeline no GoHighLevel" : "Funil no ChatCRM", kbFunnelCtrl)}
+              ${field(isGhl ? "Workflow de Nutrição (opcional)" : "Sequência de Nutrição (opcional)", kbSeqCtrl, "Inscreve o lead automaticamente ao entrar em Nutrição.")}
+            </div>
+            <div class="form-grid cols-4" style="margin-top:10px">
+              ${kbStageGrid}
+            </div>
+            <div class="chips" style="margin-top:10px">
+              ${chk(`${pfx}.sync_items_to_card`, isGhl ? "Sincronizar produto/serviço e valor (monetaryValue) na oportunidade" : "Anexar/atualizar produto e valor (R$) ao card")}
+              ${chk(`${pfx}.create_closer_task_on_handoff`, "Criar tarefa para o closer no handoff")}
+              ${chk(`${pfx}.allow_crm_in_sandbox`, "Permitir sincronizar CRM/Kanban durante testes em Sandbox (somente contas de teste)")}
+            </div>
+            ${cfgObj.allow_crm_in_sandbox ? `<p class="small" style="margin:6px 0 0;color:var(--warn,#f59e0b)">⚠️ Modo teste ativo: pipeline, valor, notas e pausa por atribuição serão sincronizados no CRM mesmo com Sandbox ligado. Desative antes de usar em conta oficial de cliente.</p>` : ""}` : ""}
+          </div>`;
+        };
 
         const crmBlock = t.crm_provider === "chatwoot" ? `
         <div class="form-grid cols-4">
@@ -1526,14 +1537,16 @@
           ${field("Agente de handoff (assignee_id)", inp("crm.chatwoot.handoff_assignee_id", "int?", 'type="number" min="1" placeholder="opcional"'))}
         </div>
         <div class="chips" style="margin-top:10px">${chk("crm.chatwoot.assignee_means_human", "Atendente atribuído pausa a IA (assignee_means_human)")}${chk("crm.chatwoot.create_missing", "Criar contato/conversa se não existir")}</div>
-        ${kbPanelHtml}`
+        ${buildKanbanPanel("chatwoot", d.crm?.chatwoot || {})}`
           : t.crm_provider === "ghl" ? `
         <div class="form-grid cols-4">
           ${field("GHL location_id", inp("crm.ghl.location_id", "str?"))}
           ${field("Campo do token (.env)", inp("crm.ghl.token_setting"))}
           ${field("Campo da location (.env)", inp("crm.ghl.location_setting"))}
           ${field("Usuário de handoff", inp("crm.ghl.handoff_user_id", "str?", 'placeholder="opcional"'))}
-        </div>` : `<p class="muted small">Sem CRM: o handoff pausa a IA e avisa o lead, sem nota privada.</p>`;
+        </div>
+        <div class="chips" style="margin-top:10px">${chk("crm.ghl.assignee_means_human", "Usuário atribuído no GHL pausa a IA (assignee_means_human)")}</div>
+        ${buildKanbanPanel("ghl", d.crm?.ghl || {})}` : `<p class="muted small">Sem CRM: o handoff pausa a IA e avisa o lead, sem nota privada.</p>`;
 
         const items = d.catalog?.items || [];
         const catalogRows = items.length ? items.map((it, i) => {
@@ -1845,7 +1858,9 @@
           ${field("CRM Nativo", sel("tenant.crm_provider", ["chatwoot", "ghl", "none"], 'data-act="crm-provider"'))}
           ${field("Modelo de IA", selPairs("tenant.llm_model", LLM_MODEL_OPTIONS, "gemini-3.8-flash"))}
           ${field("Intensidade Comercial (SDR)", selPairs("tenant.sales_intensity", SALES_INTENSITY_OPTIONS, "", 'data-type="str?"'), "span-2")}
-          ${field("Papel na abertura (Turno 1 — opcional)", inp("tenant.agent_greeting_role", "str?", 'placeholder="ex.: Sou o consultor de atendimento aqui da loja."'), "span-2")}
+          ${field("Nome do Agente (opcional)", inp("tenant.agent_name", "str?", 'placeholder="Ex.: Marcia (vazio = identifica pela empresa)"'))}
+          ${field("Gênero do Agente", selPairs("tenant.agent_gender", AGENT_GENDER_OPTIONS, "neutral"))}
+          ${field("Papel na abertura (Turno 1 — opcional)", inp("tenant.agent_greeting_role", "str?", 'placeholder="ex.: consultora de atendimento aqui da loja."'), "span-2")}
           ${field("Chave HMAC / Secret do Webhook", inp("tenant.webhook_secret", "str?", 'placeholder="opcional (sobrescreve .env)"'), "span-2")}
           <label class="field">
             <span class="row-between"><span>Silêncio para fechar o lote</span><strong id="tn-silence-val" class="mono num-badge">${esc(t.debounce_silence_seconds ?? S.overview?.debounce?.silence_seconds ?? 8)}s</strong></span>
@@ -2025,30 +2040,55 @@
               kanban_stage_map: {},
               sync_items_to_card: true,
               create_closer_task_on_handoff: true,
+              allow_crm_in_sandbox: false,
             });
           }
-          if (el.value === "ghl" && !S.draft.crm?.ghl) setPath(S.draft, "crm.ghl", { token_setting: "ghl_vizzu_api_token", location_setting: "ghl_vizzu_location_id" });
+          if (el.value === "ghl" && !S.draft.crm?.ghl) {
+            setPath(S.draft, "crm.ghl", {
+              token_setting: "ghl_vizzu_api_token",
+              location_setting: "ghl_vizzu_location_id",
+              assignee_means_human: false,
+              kanban_enabled: false,
+              kanban_stage_map: {},
+              sync_items_to_card: true,
+              create_closer_task_on_handoff: true,
+              allow_crm_in_sandbox: false,
+            });
+          }
           renderTenant();
         } else if (el.dataset.act === "kanban-toggle") {
-          setPath(S.draft, "crm.chatwoot.kanban_enabled", !!el.checked);
-          if (S.draft.crm?.chatwoot) {
-            if (S.draft.crm.chatwoot.sync_items_to_card === undefined) S.draft.crm.chatwoot.sync_items_to_card = true;
-            if (S.draft.crm.chatwoot.create_closer_task_on_handoff === undefined) S.draft.crm.chatwoot.create_closer_task_on_handoff = true;
-            if (!S.draft.crm.chatwoot.kanban_stage_map) S.draft.crm.chatwoot.kanban_stage_map = {};
+          const prov = el.dataset.crmProv || S.draft.tenant.crm_provider || "chatwoot";
+          const pfx = prov === "ghl" ? "crm.ghl" : "crm.chatwoot";
+          setPath(S.draft, `${pfx}.kanban_enabled`, !!el.checked);
+          const cfgObj = S.draft.crm?.[prov];
+          if (cfgObj) {
+            if (cfgObj.sync_items_to_card === undefined) cfgObj.sync_items_to_card = true;
+            if (cfgObj.create_closer_task_on_handoff === undefined) cfgObj.create_closer_task_on_handoff = true;
+            if (!cfgObj.kanban_stage_map) cfgObj.kanban_stage_map = {};
           }
           setDirty(true);
           renderTenant();
         } else if (el.dataset.act === "kanban-funnel") {
-          setPath(S.draft, "crm.chatwoot.kanban_funnel_id", convert(el));
+          const prov = el.dataset.crmProv || S.draft.tenant.crm_provider || "chatwoot";
+          const pfx = prov === "ghl" ? "crm.ghl" : "crm.chatwoot";
+          setPath(S.draft, `${pfx}.kanban_funnel_id`, convert(el));
           setDirty(true);
           renderTenant();
         } else if (el.dataset.act === "kanban-stage") {
+          const prov = el.dataset.crmProv || S.draft.tenant.crm_provider || "chatwoot";
           const skey = el.dataset.stageKey;
-          if (skey && S.draft.crm?.chatwoot) {
-            if (!S.draft.crm.chatwoot.kanban_stage_map) S.draft.crm.chatwoot.kanban_stage_map = {};
-            const nval = el.value === "" ? null : parseInt(el.value, 10);
-            if (nval && Number.isFinite(nval) && nval >= 1) S.draft.crm.chatwoot.kanban_stage_map[skey] = nval;
-            else delete S.draft.crm.chatwoot.kanban_stage_map[skey];
+          const cfgObj = S.draft.crm?.[prov];
+          if (skey && cfgObj) {
+            if (!cfgObj.kanban_stage_map) cfgObj.kanban_stage_map = {};
+            if (prov === "ghl") {
+              const sval = String(el.value || "").trim();
+              if (sval) cfgObj.kanban_stage_map[skey] = sval;
+              else delete cfgObj.kanban_stage_map[skey];
+            } else {
+              const nval = el.value === "" ? null : parseInt(el.value, 10);
+              if (nval && Number.isFinite(nval) && nval >= 1) cfgObj.kanban_stage_map[skey] = nval;
+              else delete cfgObj.kanban_stage_map[skey];
+            }
             setDirty(true);
           }
         } else if (el.dataset.act === "plan-tier") {
@@ -2112,17 +2152,29 @@
         switch (btn.dataset.act) {
           case "discover-kanban": {
             const tid = d.tenant.tenant_id;
-            const accId = Number(d.crm?.chatwoot?.account_id || 0);
-            const qs = accId >= 1 ? `?account_id=${encodeURIComponent(accId)}` : "";
-            const r = await act(btn, "Funis carregados do ChatCRM", () => api("GET", `/api/admin/tenants/${encodeURIComponent(tid)}/crm/kanban/discover${qs}`));
+            const prov = btn.dataset.crmProv || d.tenant.crm_provider || "chatwoot";
+            const params = new URLSearchParams({ provider: prov });
+            if (prov === "ghl") {
+              const g = d.crm?.ghl || {};
+              if (g.location_id) params.set("location_id", g.location_id);
+              if (g.token_setting) params.set("token_setting", g.token_setting);
+              if (g.location_setting) params.set("location_setting", g.location_setting);
+            } else {
+              const accId = Number(d.crm?.chatwoot?.account_id || 0);
+              if (accId >= 1) params.set("account_id", String(accId));
+            }
+            const label = prov === "ghl" ? "Pipelines carregados do GoHighLevel" : "Funis carregados do ChatCRM";
+            const r = await act(btn, label, () => api("GET", `/api/admin/tenants/${encodeURIComponent(tid)}/crm/kanban/discover?${params.toString()}`));
             if (r.ok && r.data) {
-              S.kanbanDiscover[tid] = r.data;
+              S.kanbanDiscover[`${tid}:${prov}`] = r.data;
               const funnels = r.data.funnels || [];
-              if (funnels.length && !d.crm?.chatwoot?.kanban_funnel_id) {
-                setPath(S.draft, "crm.chatwoot.kanban_funnel_id", Number(funnels[0].id));
+              const pfx = prov === "ghl" ? "crm.ghl" : "crm.chatwoot";
+              const curFunnel = d.crm?.[prov]?.kanban_funnel_id;
+              if (funnels.length && !curFunnel) {
+                setPath(S.draft, `${pfx}.kanban_funnel_id`, prov === "ghl" ? String(funnels[0].id) : Number(funnels[0].id));
                 setDirty(true);
               }
-              toast("ok", "ChatCRM conectado", `${funnels.length} funil(is) e ${(r.data.sequences || []).length} sequência(s) carregados.`);
+              toast("ok", prov === "ghl" ? "GoHighLevel conectado" : "ChatCRM conectado", `${funnels.length} ${prov === "ghl" ? "pipeline(s)" : "funil(is)"} e ${(r.data.sequences || []).length} ${prov === "ghl" ? "workflow(s)" : "sequência(s)"} carregados.`);
               renderTenant();
             }
             return;

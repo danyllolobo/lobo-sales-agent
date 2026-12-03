@@ -192,6 +192,7 @@ class Segment(StrEnum):
 PlanTier = Literal["starter", "pro", "enterprise"]
 FollowUpStrategy = Literal["warm_check", "value_reinforce", "objection_break", "breakup"]
 SalesIntensity = Literal["consultative_assertive", "balanced", "empathetic_careful"]
+AgentGender = Literal["neutral", "female", "male"]
 
 PLAN_SPECS: dict[str, dict[str, Any]] = {
     "starter": {
@@ -1520,6 +1521,9 @@ class TenantConfig(BaseModel):
 
     # Papel / apresentação curta no Turno 1 (ex.: "Sou o consultor de atendimento aqui da loja.")
     agent_greeting_role: str | None = Field(default=None, max_length=200)
+    # Nome opcional da persona do agente (ex.: "Marcia") e gênero gramatical para concordância natural
+    agent_name: str | None = Field(default=None, max_length=60)
+    agent_gender: AgentGender = "neutral"
 
     # Personalização livre de nicho/categoria e instruções específicas da empresa
     niche_name: str | None = None
@@ -1612,16 +1616,30 @@ def effective_sales_intensity(target: Segment | TenantConfig | Any) -> SalesInte
     return "balanced"
 
 
-_CLINIC_GREETING_SEGMENTS: frozenset[Segment] = frozenset({Segment.PSYCHOLOGY, Segment.CLINIC})
+_CLINIC_GREETING_SEGMENTS: frozenset[Segment] = frozenset(
+    {Segment.PSYCHOLOGY, Segment.CLINIC, Segment.DENTAL, Segment.AESTHETICS}
+)
+_RETAIL_GREETING_SEGMENTS: frozenset[Segment] = frozenset(
+    {Segment.MATTRESS, Segment.RETAIL, Segment.AUTOMOTIVE, Segment.POOLS, Segment.REAL_ESTATE}
+)
 
 
 def effective_greeting_role(target: Segment | TenantConfig | Any) -> str:
-    """Resolve a frase curta de papel da abertura no Turno 1 por cliente ou nicho."""
+    """Resolve a frase curta de papel da abertura no Turno 1 por cliente, nome/gênero opcional ou nicho."""
     if hasattr(target, "tenant") and isinstance(getattr(target, "tenant"), TenantConfig):
         target = target.tenant
+    agent_name = ""
+    agent_gender: AgentGender = "neutral"
     if isinstance(target, TenantConfig):
+        agent_name = (target.agent_name or "").strip()
+        agent_gender = target.agent_gender or "neutral"
         custom = (target.agent_greeting_role or "").strip()
         if custom:
+            if agent_name and agent_name.lower() not in custom.lower():
+                low = custom.lower()
+                if low.startswith(("faço ", "faco ", "sou ", "atuo ")):
+                    return f"Me chamo {agent_name} e {custom[0].lower()}{custom[1:]}"
+                return f"Me chamo {agent_name}, {custom[0].lower()}{custom[1:]}"
             return custom
         seg = target.segment
     elif isinstance(target, Segment):
@@ -1632,7 +1650,22 @@ def effective_greeting_role(target: Segment | TenantConfig | Any) -> str:
         except ValueError:
             seg = Segment.GENERIC
 
-    if seg in _CLINIC_GREETING_SEGMENTS:
+    if agent_name:
+        if seg in _CLINIC_GREETING_SEGMENTS:
+            return f"Me chamo {agent_name} e faço parte da equipe de acolhimento da clínica."
+        if seg in _RETAIL_GREETING_SEGMENTS:
+            if agent_gender == "female":
+                return f"Me chamo {agent_name}, consultora de atendimento aqui da loja."
+            if agent_gender == "male":
+                return f"Me chamo {agent_name}, consultor de atendimento aqui da loja."
+            return f"Me chamo {agent_name}, da equipe de atendimento aqui da loja."
+        if agent_gender == "female":
+            return f"Me chamo {agent_name}, consultora de atendimento aqui da empresa."
+        if agent_gender == "male":
+            return f"Me chamo {agent_name}, consultor de atendimento aqui da empresa."
+        return f"Me chamo {agent_name} e faço parte da equipe de atendimento aqui da empresa."
+
+    if seg in {Segment.PSYCHOLOGY, Segment.CLINIC}:
         return "Faço parte da equipe de acolhimento da clínica."
     if seg in {Segment.MATTRESS, Segment.RETAIL}:
         return "Sou o consultor de atendimento aqui da loja."

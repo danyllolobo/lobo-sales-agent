@@ -627,6 +627,23 @@ def build_system_prompt(
     allow_two_opt = bool(jev_dict.get("allow_two_option_question", False))
 
     greeting_role = effective_greeting_role(tenant.tenant)
+    agent_name = (tenant.tenant.agent_name or "").strip()
+    agent_gender = tenant.tenant.agent_gender or "neutral"
+    agent_identity_line = ""
+    if agent_name:
+        gender_hint = (
+            "feminino (ex.: consultora, obrigada, pronta pra ajudar)"
+            if agent_gender == "female"
+            else (
+                "masculino (ex.: consultor, obrigado, pronto pra ajudar)"
+                if agent_gender == "male"
+                else "neutro / equipe"
+            )
+        )
+        agent_identity_line = (
+            f"- IDENTIDADE DO ATENDENTE (OBRIGATÓRIO): Seu nome é *{agent_name}* (gênero gramatical: {gender_hint}). "
+            f"SEMPRE se apresente dizendo seu nome ('Me chamo {agent_name}...') no 1º contato e mantenha concordância de gênero natural.\n"
+        )
     total_ai_turns = sum(1 for m in (history or []) if isinstance(m, AIMessage) and getattr(m, "content", None))
 
     if lead.name:
@@ -701,6 +718,7 @@ def build_system_prompt(
         f"- Data/hora atual no fuso do cliente ({tenant.tenant.timezone}): {now_local:%Y-%m-%d %H:%M} "
         f"(use datas no formato AAAA-MM-DD ao chamar `check_available_slots`).\n"
         f"- Serviços disponíveis para agendamento: {services_desc}.\n"
+        f"{agent_identity_line}"
         f"{name_directive}"
         f"- name_ask_count={name_ask_count}.\n"
         f"- Status do lead: {lead.status.value} ({'recorrente' if is_returning else 'novo contato'}).\n"
