@@ -367,6 +367,64 @@ _AD_BODY_LINE_RE = re.compile(
     r"(?:corpo do an[úu]ncio|texto do an[úu]ncio|descri[çc][ãa]o do an[úu]ncio)\s*[:\-–]\s*([^\n\r]+)",
     re.IGNORECASE,
 )
+_FB_ADS_HEADER_RE = re.compile(r"(?:^|\n)\s*type\s+message\s*:\s*fb_?ads\b[^\n]*", re.IGNORECASE)
+_FB_ADS_META_START_RE = re.compile(
+    r"(?:^|\n)\s*(?:conversionSource|entryPointConversionApp|entryPointConversionSource|Data\s+Ads)\s*:",
+    re.IGNORECASE,
+)
+_FB_ADS_KV_RE = re.compile(
+    r"^\s*(conversionSource|entryPointConversionApp|entryPointConversionSource|Data\s+Ads|"
+    r"title|body|sourceType|sourceId|sourceUrl|mediaUrl|thumbnailUrl|ctwaClid|"
+    r"showAdAttribution|renderLargerThumbnail)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_FB_ADS_CANONICAL_KEYS: dict[str, str] = {
+    "conversionsource": "conversionSource",
+    "entrypointconversionapp": "entryPointConversionApp",
+    "entrypointconversionsource": "entryPointConversionSource",
+    "title": "title",
+    "body": "body",
+    "sourcetype": "sourceType",
+    "sourceid": "sourceId",
+    "sourceurl": "sourceUrl",
+    "mediaurl": "mediaUrl",
+    "thumbnailurl": "thumbnailUrl",
+    "ctwaclid": "ctwaClid",
+    "showadattribution": "showAdAttribution",
+    "renderlargerthumbnail": "renderLargerThumbnail",
+}
+
+
+def _parse_fb_ads_meta_block(meta_block: str) -> dict[str, Any]:
+    """Extrai campos estruturados (`title`, `body`, `sourceId`, `sourceUrl`, `mediaUrl`, `ctwaClid`, etc.)
+    de blocos `conversionSource:` / `Data Ads:` preservando descrições multilinhas."""
+    parsed: dict[str, str] = {}
+    current_key: str | None = None
+    for raw_line in meta_block.splitlines():
+        m = _FB_ADS_KV_RE.match(raw_line)
+        if m:
+            key_norm = re.sub(r"\s+", "", m.group(1).strip().lower())
+            val = m.group(2).strip()
+            if key_norm == "dataads":
+                current_key = None
+                continue
+            canon = _FB_ADS_CANONICAL_KEYS.get(key_norm)
+            if canon:
+                parsed[canon] = val
+                current_key = canon
+            else:
+                current_key = None
+            continue
+        if current_key in ("body", "title"):
+            cont = raw_line.strip()
+            if cont:
+                parsed[current_key] = f"{parsed[current_key]}\n{cont}".strip() if parsed.get(current_key) else cont
+
+    meta: dict[str, Any] = {"source_type": parsed.get("sourceType") or "ad"}
+    for key, val in parsed.items():
+        if val:
+            meta[key] = val
+    return meta
 
 
 def normalize_ad_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -395,14 +453,54 @@ def normalize_ad_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def split_ad_metadata_from_text(text: str | None) -> tuple[str | None, dict[str, Any]]:
-    """Separa cabeçalhos de anúncio concatenados por integrações legadas do texto real digitado pelo cliente.
+    """Separa cabeçalhos/blocos de anúncio (`mensagem do cliente:` e `type message: FB_Ads` / `Data Ads:`)
+    do texto real digitado pelo cliente.
 
     Garante que `message.text` contenha EXCLUSIVAMENTE o que o cliente digitou e que o texto do criativo
     fique isolado em `ad_metadata`.
     """
     if not text:
         return text, {}
-    parts = _AD_CLIENT_MSG_SPLIT_RE.split(text, maxsplit=1)
+
+    normalized_breaks = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    # 1. Formato AstraCalls / WAHA / ChatCRM (`type message: FB_Ads` + `conversionSource:` / `Data Ads:`)
+    has_fb_header = bool(_FB_ADS_HEADER_RE.search(normalized_breaks))
+    has_fb_meta = bool(_FB_ADS_META_START_RE.search(normalized_breaks))
+    if has_fb_header or has_fb_meta:
+        working = normalized_breaks
+        cmd_token = ""
+        m_cmd = _SANDBOX_PREFIX_RE.match(working)
+        if m_cmd:
+            cmd_token = m_cmd.group(1).strip()
+            working = working[m_cmd.end() :]
+
+        if has_fb_header:
+            working = _FB_ADS_HEADER_RE.sub("\n", working)
+
+        # Caso o comando de sandbox (/lobo) tenha vindo logo após `type message: FB_Ads`
+        if not cmd_token:
+            m_cmd_after = _SANDBOX_PREFIX_RE.match(working)
+            if m_cmd_after:
+                cmd_token = m_cmd_after.group(1).strip()
+                working = working[m_cmd_after.end() :]
+
+        meta_match = _FB_ADS_META_START_RE.search(working)
+        if meta_match is not None:
+            raw_customer = working[: meta_match.start()].strip()
+            meta_block = working[meta_match.start() :]
+            meta = _parse_fb_ads_meta_block(meta_block)
+        else:
+            raw_customer = working.strip()
+            meta = {"source_type": "ad", "conversionSource": "FB_Ads"}
+
+        customer_text = raw_customer or "Olá"
+        if cmd_token and not customer_text.lower().startswith(cmd_token.lower()):
+            customer_text = f"{cmd_token} {customer_text}".strip()
+        return customer_text, normalize_ad_metadata(meta)
+
+    # 2. Formato legado (`... mensagem do cliente: <texto>`)
+    parts = _AD_CLIENT_MSG_SPLIT_RE.split(normalized_breaks, maxsplit=1)
     if len(parts) == 2 and parts[1].strip():
         ad_header = parts[0].strip()
         customer_text = parts[1].strip()
@@ -412,7 +510,7 @@ def split_ad_metadata_from_text(text: str | None) -> tuple[str | None, dict[str,
             ad_header = ad_header[m_cmd.end() :].strip()
             if not customer_text.lower().startswith(cmd_token.lower()):
                 customer_text = f"{cmd_token} {customer_text}".strip()
-        meta: dict[str, Any] = {"source_type": "ad"}
+        meta = {"source_type": "ad"}
         m_title = _AD_TITLE_LINE_RE.search(ad_header)
         m_body = _AD_BODY_LINE_RE.search(ad_header)
         if m_title:

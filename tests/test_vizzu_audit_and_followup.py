@@ -728,3 +728,120 @@ async def test_vizzu_turn2_explicit_psychiatrist_switches_topic_without_greeting
     assert "0 a 5 anos ou 6 a 12 anos ou 0 a 5 anos" not in res_2.reply_text
 
 
+# =========================================================================== #
+# Regressão Conversa #34 — Isolamento FB_Ads / Data Ads e Modalidade Clínica
+# =========================================================================== #
+_CONVERSA_34_FB_ADS_PAYLOAD = (
+    "type message: FB_Ads\n"
+    "Olá! Posso ter mais informações sobre isso?\n"
+    "conversionSource: FB_Ads\n"
+    "entryPointConversionApp: instagram\n"
+    "entryPointConversionSource: ctwa_ad\n"
+    "Data Ads:\n"
+    "title: Avaliação Psicológica • R$ 695\n"
+    "body: Avaliação completa para adolescentes e adultos (13+ anos), com laudo e devolutiva presencial.\n"
+    "sourceType: ad\n"
+    "sourceId: 120213456789012345\n"
+    "sourceUrl: https://fb.me/vizzu-aval-psi\n"
+    "mediaUrl: https://scontent.xx.fbcdn.net/v/t45.1600-4/vizzu.jpg\n"
+    "ctwaClid: Afd987654321xyz"
+)
+
+
+def test_conversa_34_fb_ads_isolation_and_clinical_modality_extraction() -> None:
+    from src.agent.jev_guard import extract_lead_attributes
+    from src.core.schemas import Segment, split_ad_metadata_from_text
+
+    # 1. IncomingMessage isola texto real do cliente e popula ad_metadata sem vazamento do criativo
+    msg = IncomingMessage(
+        message_id="msg_c34_1",
+        tenant_id="vizzu",
+        provider=Provider.ASTRACALLS,
+        session_id="default",
+        contact_phone="5591982054450",
+        type=MessageType.TEXT,
+        text=_CONVERSA_34_FB_ADS_PAYLOAD,
+        timestamp=FIXED_NOW,
+    )
+    assert msg.text == "Olá! Posso ter mais informações sobre isso?"
+    assert msg.ad_metadata["ad_title"] == "Avaliação Psicológica • R$ 695"
+    assert "(13+ anos)" in msg.ad_metadata["ad_body"]
+    assert msg.ad_metadata["ad_id"] == "120213456789012345"
+    assert msg.ad_metadata["ad_url"] == "https://fb.me/vizzu-aval-psi"
+    assert msg.ad_metadata["ctwa_clid"] == "Afd987654321xyz"
+
+    # Preserva prefixo de sandbox `/lobo` para a trava sandbox ativar corretamente
+    sb_text, sb_meta = split_ad_metadata_from_text(f"/lobo\n{_CONVERSA_34_FB_ADS_PAYLOAD}")
+    assert sb_text == "/lobo Olá! Posso ter mais informações sobre isso?"
+    assert sb_meta["ad_id"] == "120213456789012345"
+
+    # Clique em anúncio sem texto digitado usa fallback neutro "Olá"
+    empty_click = (
+        "type message: FB_Ads\n"
+        "conversionSource: FB_Ads\n"
+        "Data Ads:\n"
+        "title: Avaliação Psicológica • R$ 695\n"
+        "body: Para adolescentes (13+ anos) com laudo.\n"
+    )
+    clean_empty, empty_meta = split_ad_metadata_from_text(empty_click)
+    assert clean_empty == "Olá"
+    assert empty_meta["ad_title"] == "Avaliação Psicológica • R$ 695"
+
+    # 2. extract_lead_attributes sobre o payload bruto NÃO contamina idade_paciente nem modalidade_interesse
+    attrs_ad = extract_lead_attributes(_CONVERSA_34_FB_ADS_PAYLOAD, segment=Segment.PSYCHOLOGY)
+    assert attrs_ad.get("idade_paciente") is None
+    assert attrs_ad.get("publico") is None
+    assert attrs_ad.get("modalidade_interesse") is None
+    assert attrs_ad.get("origem_anuncio") == "meta_ads"
+
+    # 4. "Quero avaliação psicológica com laudo" -> "avaliação psicológica" (nunca "avaliação neuropsicológica")
+    attrs_psi = extract_lead_attributes("Quero avaliação psicológica com laudo", segment=Segment.PSYCHOLOGY)
+    assert attrs_psi.get("modalidade_interesse") == "avaliação psicológica"
+
+    # Menção genérica de "laudo" sem especialidade não força neuropsicológica
+    attrs_laudo_only = extract_lead_attributes("Preciso de um laudo para a escola", segment=Segment.PSYCHOLOGY)
+    assert attrs_laudo_only.get("modalidade_interesse") is None
+
+    # Sinais reais de neuropsicologia continuam funcionando
+    attrs_neuro = extract_lead_attributes("Quero avaliação neuropsicológica para TDAH", segment=Segment.PSYCHOLOGY)
+    assert attrs_neuro.get("modalidade_interesse") == "avaliação neuropsicológica"
+
+
+async def test_conversa_34_two_turn_vizzu_fb_ads_does_not_hallucinate_age_or_neuro_combo(
+    store: JsonTenantDataStore,
+    fake_redis,
+) -> None:
+    """Regressão Conversa #34 (2 turnos):
+    Turno 1: payload FB_Ads (com `(13+ anos)` e `laudo` no criativo) + "Olá! Posso ter mais informações sobre isso?"
+    Turno 2: "olá\nme chamo Danyllo"
+    Resultado: NÃO cita "13 anos" nem despeja Combo de Avaliação Neuropsicológica (R$ 1.597,00);
+    faz acolhimento e descoberta normalmente!
+    """
+    runner, _gw, _crm, _handoff, _pause_reg, _conv = _build_runner(store, fake_redis)
+    phone = "5591985050505"
+
+    res_1 = await runner.handle_batch(
+        _make_batch("vizzu", phone, [_CONVERSA_34_FB_ADS_PAYLOAD], push_name="D Lobo")
+    )
+    assert res_1.human_handoff_requested is False
+    assert res_1.lead.attributes.get("idade_paciente") is None
+    assert res_1.lead.attributes.get("modalidade_interesse") is None
+    assert res_1.lead.attributes.get("origem_anuncio") == "meta_ads"
+    assert "13 anos" not in (res_1.reply_text or "").lower()
+    assert "1.597" not in (res_1.reply_text or "")
+
+    res_2 = await runner.handle_batch(
+        _make_batch("vizzu", phone, ["olá\nme chamo Danyllo"], push_name="D Lobo")
+    )
+    assert res_2.human_handoff_requested is False
+    assert res_2.lead.name == "Danyllo"
+    assert res_2.lead.attributes.get("idade_paciente") is None
+    assert res_2.lead.attributes.get("modalidade_interesse") is None
+    reply2_low = (res_2.reply_text or "").lower()
+    assert "13 anos" not in reply2_low
+    assert "1.597" not in reply2_low
+    assert "neuropsicol" not in reply2_low
+    assert "danyllo" in reply2_low
+
+
+

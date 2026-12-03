@@ -489,7 +489,7 @@ def extract_lead_attributes(
     """
     unquoted = _strip_quoted_header(text)
     customer_only_text, embedded_ad = split_ad_metadata_from_text(unquoted)
-    effective_text = customer_only_text or unquoted
+    effective_text = (customer_only_text or "") if embedded_ad else (customer_only_text or unquoted)
     norm = f" {normalize_text(effective_text)} "
     attrs: dict[str, str] = {}
     if embedded_ad:
@@ -569,7 +569,17 @@ def extract_lead_attributes(
 
     # Psicologia e Psiquiatria
     if segment is Segment.PSYCHOLOGY or any(
-        k in norm for k in (" terapia ", " psicoterapia ", " neuropsicologica ", " neuropsicologia ", " psiquiatra ", " psiquiatria ")
+        k in norm
+        for k in (
+            " terapia ",
+            " psicoterapia ",
+            " avaliacao psicologica ",
+            " psicodiagnostico ",
+            " neuropsicologica ",
+            " neuropsicologia ",
+            " psiquiatra ",
+            " psiquiatria ",
+        )
     ):
         if any(k in norm for k in (" infantil ", " crianca ", " filho ", " filha ", " menino ", " menina ")):
             attrs["publico"] = "infantil"
@@ -577,10 +587,10 @@ def extract_lead_attributes(
             attrs["publico"] = "adulto"
         if any(k in norm for k in (" psiquiatra ", " psiquiatria ", " consulta psiquiatrica ", " laudo psiquiatrico ")):
             attrs["modalidade_interesse"] = "psiquiatria"
-        elif any(k in norm for k in (" neuropsicologica ", " neuropsicologia ", " tdah ", " autismo ", " tea ", " laudo ")):
-            attrs["modalidade_interesse"] = "avaliação neuropsicológica"
         elif any(k in norm for k in (" avaliacao psicologica ", " psicodiagnostico ")):
             attrs["modalidade_interesse"] = "avaliação psicológica"
+        elif any(k in norm for k in (" neuropsicologica ", " neuropsicologia ", " tdah ", " autismo ", " tea ")):
+            attrs["modalidade_interesse"] = "avaliação neuropsicológica"
         elif any(k in norm for k in (" terapia ", " psicoterapia ", " sessao ", " psicologo ", " psicologa ")):
             attrs["modalidade_interesse"] = "psicoterapia"
 
