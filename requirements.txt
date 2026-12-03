@@ -21,6 +21,7 @@ fakeredis[lua]>=2.26.0    # Redis em memória p/ testes e dev local (REDIS_BACKE
 langgraph>=0.2.0
 langchain-core>=0.3.0
 langchain-google-genai>=2.0.0
+langchain-openai>=0.3.0
 openai>=1.40.0
 
 # --- Banco de Dados ---

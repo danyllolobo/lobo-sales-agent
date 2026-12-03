@@ -258,7 +258,7 @@ PLAN_SPECS: dict[str, dict[str, Any]] = {
             "Catálogo completo ilimitado",
             "Integração com ERP / Estoque / API Externa",
             "Régua de follow-up completa (até 6 etapas)",
-            "Modelos de Raciocínio Avançado (Gemini Pro / GPT-4o)",
+            "Modelos de Raciocínio Avançado (Gemini Pro / GPT-6.2)",
         ],
     },
 }
@@ -1493,8 +1493,10 @@ SUPPORTED_LLM_MODELS: tuple[str, ...] = (
     "gemini-3-pro",
     "gemini-4-hydrogen",
     "gemini-4-argon",
-    "gpt-4o",
-    "gpt-4o-mini",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
 )
 
 

@@ -1562,13 +1562,49 @@ class DeterministicSalesChatModel(BaseChatModel):
         return AIMessage(content=sanitize_whatsapp_formatting("\n\n".join(parts)))
 
 
+def is_openai_model(model_name: str) -> bool:
+    """Retorna True para modelos servidos pela OpenAI API (GPT-6+, GPT-5, GPT-4, o1/o3/o4)."""
+    return (model_name or "").strip().lower().startswith(("gpt-", "o1", "o3", "o4"))
+
+
+def openai_supports_custom_temperature(model_name: str) -> bool:
+    """Modelos GPT-5+, GPT-6+ e família o1/o3/o4 aceitam apenas a temperatura padrão (1) na API OpenAI."""
+    low = (model_name or "").strip().lower()
+    return not low.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+
+def create_openai_chat_model(settings: Settings | None, model_name: str) -> BaseChatModel:
+    """Instancia `ChatOpenAI` respeitando as restrições de temperatura dos modelos GPT-6+."""
+    try:
+        from langchain_openai import ChatOpenAI  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ValueError(
+            f"O modelo OpenAI '{model_name}' requer o pacote 'langchain-openai' instalado."
+        ) from exc
+    api_key = (
+        settings.openai_api_key.get_secret_value()
+        if settings is not None and settings.openai_api_key is not None
+        else None
+    )
+    if not api_key:
+        raise ValueError(f"OPENAI_API_KEY não configurada para usar o modelo '{model_name}'.")
+    kwargs: dict[str, Any] = {"model": model_name, "api_key": api_key}
+    if openai_supports_custom_temperature(model_name):
+        kwargs["temperature"] = 0.2
+    return ChatOpenAI(**kwargs)
+
+
 def create_gemini_chat_model(settings: Settings, model_name: str | None = None) -> BaseChatModel:
-    """Instancia o `ChatGoogleGenerativeAI` se `GOOGLE_API_KEY` estiver configurada;
-    caso contrário, retorna `DeterministicSalesChatModel` com o `model_name` selecionado."""
+    """Instancia o LLM configurado (`ChatOpenAI` para modelos GPT/o-series ou `ChatGoogleGenerativeAI` para Gemini);
+    caso não haja chave configurada, retorna `DeterministicSalesChatModel` com o `model_name` selecionado."""
     candidate = (model_name or "").strip()
     if not candidate or candidate == "default":
         candidate = (settings.gemini_model or "gemini-3.8-flash").strip()
     selected_model = candidate.removeprefix("models/")
+    if is_openai_model(selected_model):
+        if settings.openai_enabled:
+            return create_openai_chat_model(settings, selected_model)
+        return DeterministicSalesChatModel(model_name=selected_model)
     if settings.gemini_enabled and settings.google_api_key is not None:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -1745,21 +1781,8 @@ class AgentNodes:
 
     def _build_runtime_model(self, model_name: str, base: BaseChatModel) -> BaseChatModel:
         """Instancia um LLM real já validado para `model_name` (sem depender de `model_copy` raso)."""
-        if model_name.startswith(("gpt-", "o1", "o3", "o4")):
-            try:
-                from langchain_openai import ChatOpenAI  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise ValueError(
-                    f"O modelo OpenAI '{model_name}' requer o pacote 'langchain-openai' instalado."
-                ) from exc
-            api_key = (
-                self._settings.openai_api_key.get_secret_value()
-                if self._settings is not None and self._settings.openai_api_key is not None
-                else None
-            )
-            if not api_key:
-                raise ValueError(f"OPENAI_API_KEY não configurada para usar o modelo '{model_name}'.")
-            return ChatOpenAI(model=model_name, api_key=api_key, temperature=0.2)
+        if is_openai_model(model_name):
+            return create_openai_chat_model(self._settings, model_name)
 
         if self._settings is not None and self._settings.gemini_enabled and self._settings.google_api_key is not None:
             return create_gemini_chat_model(self._settings, model_name=model_name)

@@ -84,7 +84,18 @@
     { step: 3, delay_minutes: 4320, label: "3º Toque — Reativação Consultiva (+3 dias)", strategy: "objection_break", custom_message: null },
     { step: 4, delay_minutes: 10080, label: "4º Toque — Despedida Sem Pressão (+7 dias)", strategy: "breakup", custom_message: null },
   ];
-  const LLM_MODELS = ["default", "gemini-3.8-flash", "gemini-2.5-pro", "gemini-3-pro", "gemini-4-hydrogen", "gemini-4-argon", "gpt-4o", "gpt-4o-mini"];
+  const LLM_MODELS = [
+    "default",
+    "gemini-3.8-flash",
+    "gemini-2.5-pro",
+    "gemini-3-pro",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+  ];
   const LLM_MODEL_OPTIONS = [
     ["default", "Padrão do Sistema (Global)"],
     ["gemini-3.8-flash", "gemini-3.8-flash (Ultra Rápido & Econômico)"],
@@ -92,8 +103,10 @@
     ["gemini-3-pro", "gemini-3-pro (Negociação Complexa)"],
     ["gemini-4-hydrogen", "gemini-4-hydrogen (Rápido & Agêntico)"],
     ["gemini-4-argon", "gemini-4-argon (Máxima Conversão)"],
-    ["gpt-4o", "gpt-4o (OpenAI)"],
-    ["gpt-4o-mini", "gpt-4o-mini (OpenAI)"],
+    ["gpt-6.2-astra", "GPT-6.2 Astra (OpenAI — Máxima Capacidade)"],
+    ["gpt-6.2-sol", "GPT-6.2 Sol (OpenAI — Agentes em Escala)"],
+    ["gpt-6.1-terra", "GPT-6.1 Terra (OpenAI — Rápido, Visão & Escrita Natural)"],
+    ["gpt-6-luna", "GPT-6 Luna (OpenAI — Ultra Eficiente / Alto Volume)"],
   ];
   const SALES_INTENSITY_OPTIONS = [
     ["", "Automático do segmento (Recomendado)"],

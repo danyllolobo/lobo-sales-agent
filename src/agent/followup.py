@@ -308,7 +308,7 @@ def _extract_llm_text(content: Any) -> str:
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
-            if isinstance(item, dict) and item.get("text"):
+            if isinstance(item, dict) and item.get("type", "text") == "text" and item.get("text"):
                 parts.append(str(item["text"]))
             elif isinstance(item, str):
                 parts.append(item)
@@ -406,13 +406,9 @@ class FollowUpService:
             if target_model.startswith(("gpt-", "o1", "o3", "o4")):
                 try:
                     if self._settings.openai_api_key is not None:
-                        from langchain_openai import ChatOpenAI  # type: ignore[import-not-found]
+                        from src.agent.nodes import create_openai_chat_model
 
-                        oa_llm = ChatOpenAI(
-                            model=target_model,
-                            api_key=self._settings.openai_api_key.get_secret_value(),
-                            temperature=0.2,
-                        )
+                        oa_llm = create_openai_chat_model(self._settings, target_model)
                         self._llm_cache[target_model] = oa_llm
                         return oa_llm
                 except Exception as exc:  # noqa: BLE001
