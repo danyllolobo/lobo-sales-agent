@@ -67,6 +67,7 @@ from src.core.schemas import (
     split_human_chunks,
     utcnow,
 )
+from src.core.usage import UsageTracker
 from src.crm.base import CRMConnector
 from src.gateways.base import WhatsAppGateway
 from src.tools.calendar import CalendarService
@@ -411,6 +412,7 @@ class SalesAgentRunner:
         check_crm_human_active: bool = False,
         sandbox: Any | None = None,
         http_client: Any | None = None,
+        usage_tracker: UsageTracker | None = None,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._settings = settings or get_settings()
@@ -425,6 +427,7 @@ class SalesAgentRunner:
         self._crm_resolver = crm_resolver or (lambda _t: None)
         self._buffer = buffer
         self._sandbox = sandbox
+        self._usage_tracker = usage_tracker or UsageTracker(getattr(self._conv_store, "_redis", None))
         self._clock = clock
 
         effective_jev = jev_guard
@@ -559,6 +562,23 @@ class SalesAgentRunner:
                 )
             await self._conv_store.save(updated_lead, updated_messages)
 
+            token_usage = final_state.get("token_usage")
+            if not final_state.get("silenced") and self._usage_tracker is not None:
+                u = token_usage if isinstance(token_usage, dict) else {}
+                await self._usage_tracker.record(
+                    batch.tenant_id,
+                    model=u.get("model") or updated_lead.attributes.get("llm_model"),
+                    input_tokens=int(u.get("input_tokens") or 0),
+                    cached_tokens=int(u.get("cached_tokens") or 0),
+                    output_tokens=int(u.get("output_tokens") or 0),
+                    reasoning_tokens=int(u.get("reasoning_tokens") or 0),
+                    total_tokens=int(u.get("total_tokens") or 0),
+                    turns=1,
+                    llm_calls=int(u.get("llm_calls") or 0),
+                    followup_calls=0,
+                    at=self._clock(),
+                )
+
             latency_ms = (time.perf_counter() - t0) * 1000
             result = TurnResult(
                 turn_id=turn_id,
@@ -577,6 +597,7 @@ class SalesAgentRunner:
                 reply_text=final_state.get("reply_text"),
                 outgoing_message=outgoing,
                 outgoing_media_plan=media_plan,
+                token_usage=token_usage,
                 lead=updated_lead,
                 latency_ms=latency_ms,
             )

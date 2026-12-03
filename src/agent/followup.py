@@ -48,6 +48,7 @@ from src.core.schemas import (
     sanitize_whatsapp_formatting,
     utcnow,
 )
+from src.core.usage import UsageTracker, extract_llm_usage
 from src.gateways.base import WhatsAppGateway
 from src.tools.handoff import AIPauseRegistry
 from src.tools.tenant_data import TenantData, TenantDataStore
@@ -316,6 +317,40 @@ def _extract_llm_text(content: Any) -> str:
     return str(content or "").strip()
 
 
+_EXPENSIVE_OPENAI_MODELS: frozenset[str] = frozenset(
+    {"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"}
+)
+_EXPENSIVE_GEMINI_MODELS: frozenset[str] = frozenset(
+    {"gemini-4-hydrogen", "gemini-4-argon", "gemini-3-pro", "gemini-2.5-pro"}
+)
+
+
+def resolve_followup_model_name(t_cfg: TenantConfig, settings: Settings) -> str:
+    """Resolve o modelo econômico ideal para follow-ups (mantendo a família do cliente).
+
+    Regras:
+    - `settings.followup_llm_model` tem prioridade máxima quando definido no `.env`.
+    - Modelos caros OpenAI (`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`) -> `gpt-6-luna`.
+    - Modelos caros Gemini (`gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3-pro`, `gemini-2.5-pro`)
+      -> `gemini-3.5-flash-lite`.
+    - Modelos já econômicos (`gpt-6-luna`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) permanecem iguais.
+    """
+    override = (settings.followup_llm_model or "").strip()
+    if override and override != "default":
+        return override.removeprefix("models/")
+
+    preferred = (t_cfg.llm_model or "").strip()
+    default_model = (settings.gemini_model or "gemini-3.8-flash").strip()
+    base_model = (default_model if (not preferred or preferred == "default") else preferred).removeprefix("models/")
+    low = base_model.lower()
+
+    if low in _EXPENSIVE_OPENAI_MODELS and settings.openai_enabled:
+        return "gpt-6-luna"
+    if low in _EXPENSIVE_GEMINI_MODELS and settings.gemini_enabled:
+        return "gemini-3.5-flash-lite"
+    return base_model
+
+
 class FollowUpService:
     """Serviço de varredura e disparo da Régua Progressiva de Follow-up."""
 
@@ -330,6 +365,7 @@ class FollowUpService:
         buffer: Any | None = None,
         llm: BaseChatModel | None = None,
         settings: Settings | None = None,
+        usage_tracker: UsageTracker | None = None,
         llm_timeout_seconds: float = 25.0,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
@@ -341,6 +377,7 @@ class FollowUpService:
         self._buffer = buffer
         self._llm = llm
         self._settings = settings
+        self._usage_tracker = usage_tracker
         self._llm_cache: dict[str, BaseChatModel] = {}
         self._llm_timeout_seconds = max(0.5, float(llm_timeout_seconds))
         self._clock = clock
@@ -387,63 +424,85 @@ class FollowUpService:
                 type(exc).__name__,
             )
 
+    def _build_followup_model_instance(self, target_model: str, *, minimal_thinking: bool = True) -> BaseChatModel | None:
+        if self._settings is None:
+            return None
+        from src.agent.nodes import (
+            DeterministicSalesChatModel,
+            create_gemini_chat_model,
+            create_openai_chat_model,
+            is_openai_model,
+        )
+
+        cache_key = f"{target_model}:{'min' if minimal_thinking else 'std'}"
+        if cache_key in self._llm_cache:
+            return self._llm_cache[cache_key]
+
+        max_out = min(self._settings.llm_max_output_tokens, 512)
+        t_level = "minimal" if minimal_thinking else None
+        if is_openai_model(target_model):
+            try:
+                if self._settings.openai_api_key is not None:
+                    oa_llm = create_openai_chat_model(
+                        self._settings,
+                        target_model,
+                        reasoning_effort_override=t_level,
+                        max_output_tokens_override=max_out,
+                    )
+                    self._llm_cache[cache_key] = oa_llm
+                    return oa_llm
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Fallback do modelo OpenAI %s no follow-up (%s)", target_model, type(exc).__name__)
+        else:
+            try:
+                try:
+                    candidate = create_gemini_chat_model(
+                        self._settings,
+                        model_name=target_model,
+                        thinking_level_override=t_level,
+                        max_output_tokens_override=max_out,
+                    )
+                except TypeError:
+                    candidate = create_gemini_chat_model(self._settings, model_name=target_model)
+                if not isinstance(candidate, DeterministicSalesChatModel):
+                    self._llm_cache[cache_key] = candidate
+                    return candidate
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Fallback do modelo Gemini %s no follow-up (%s)", target_model, type(exc).__name__)
+        return None
+
     def _resolve_followup_llm(self, t_cfg: TenantConfig) -> BaseChatModel | None:
-        """Resolve o LLM contextual para follow-up (respeitando overrides e testes determinísticos)."""
-        from src.agent.nodes import DeterministicSalesChatModel, create_gemini_chat_model
+        """Resolve o LLM econômico para follow-up (respeitando overrides e testes determinísticos)."""
+        from src.agent.nodes import DeterministicSalesChatModel
 
         if self._settings is not None and not self._settings.is_test:
-            preferred = (t_cfg.llm_model or "").strip()
-            default_model = (self._settings.gemini_model or "gemini-3.8-flash").strip()
-            if (
-                self._llm is not None
-                and not isinstance(self._llm, DeterministicSalesChatModel)
-                and (not preferred or preferred == "default" or preferred == default_model)
-            ):
-                return self._llm
-            target_model = default_model if (not preferred or preferred == "default") else preferred
-            if target_model in self._llm_cache:
-                return self._llm_cache[target_model]
-            if target_model.startswith(("gpt-", "o1", "o3", "o4")):
-                try:
-                    if self._settings.openai_api_key is not None:
-                        from src.agent.nodes import create_openai_chat_model
-
-                        oa_llm = create_openai_chat_model(self._settings, target_model)
-                        self._llm_cache[target_model] = oa_llm
-                        return oa_llm
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Fallback do modelo OpenAI %s no follow-up (%s)", target_model, type(exc).__name__)
-            else:
-                try:
-                    candidate = create_gemini_chat_model(self._settings, model_name=target_model)
-                    if not isinstance(candidate, DeterministicSalesChatModel):
-                        self._llm_cache[target_model] = candidate
-                        return candidate
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Fallback do modelo Gemini %s no follow-up (%s)", target_model, type(exc).__name__)
+            target_model = resolve_followup_model_name(t_cfg, self._settings)
+            if self._llm is not None and not isinstance(self._llm, DeterministicSalesChatModel):
+                injected_name = str(
+                    getattr(self._llm, "model_name", None) or getattr(self._llm, "model", None) or ""
+                ).removeprefix("models/")
+                if injected_name == target_model:
+                    return self._llm
+            built = self._build_followup_model_instance(target_model, minimal_thinking=True)
+            if built is not None:
+                return built
         if self._llm is not None and not isinstance(self._llm, DeterministicSalesChatModel):
             return self._llm
         return None
 
     def _resolve_secondary_fallback_llm(self, t_cfg: TenantConfig) -> BaseChatModel | None:
-        """Retorna um modelo Gemini rápido alternativo caso o modelo principal do tenant exceda o timeout."""
+        """Se o modelo econômico falhar, cai no modelo principal do tenant (ou modelo padrão global) antes do fallback determinístico."""
         if self._settings is None or self._settings.is_test:
             return None
-        from src.agent.nodes import DeterministicSalesChatModel, create_gemini_chat_model
-
+        economical = resolve_followup_model_name(t_cfg, self._settings)
         preferred = (t_cfg.llm_model or "").strip()
-        default_model = (self._settings.gemini_model or "gemini-3.8-flash").strip()
-        if not default_model or not preferred or preferred in ("default", default_model):
-            return None
-        if default_model in self._llm_cache:
-            return self._llm_cache[default_model]
-        try:
-            candidate = create_gemini_chat_model(self._settings, model_name=default_model)
-            if not isinstance(candidate, DeterministicSalesChatModel):
-                self._llm_cache[default_model] = candidate
-                return candidate
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Modelo secundário %s indisponível no follow-up (%s)", default_model, type(exc).__name__)
+        default_model = (self._settings.gemini_model or "gemini-3.8-flash").strip().removeprefix("models/")
+        primary = (default_model if (not preferred or preferred == "default") else preferred).removeprefix("models/")
+        for candidate_name in (primary, default_model):
+            if candidate_name and candidate_name != economical:
+                built = self._build_followup_model_instance(candidate_name, minimal_thinking=False)
+                if built is not None:
+                    return built
         return None
 
     async def _invoke_contextual_model(
@@ -452,11 +511,24 @@ class FollowUpService:
         sys_prompt: str,
         user_prompt: str,
         session_prices: list[str],
+        *,
+        tenant_id: str | None = None,
     ) -> str | None:
+        llm_calls = 0
+        acc = {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
+
+        def _add_usage(msg: Any) -> None:
+            nonlocal llm_calls
+            llm_calls += 1
+            delta = extract_llm_usage(msg)
+            for k in acc:
+                acc[k] += delta[k]
+
         resp = await asyncio.wait_for(
             llm.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
             timeout=self._llm_timeout_seconds,
         )
+        _add_usage(resp)
         candidate = sanitize_whatsapp_formatting(_extract_llm_text(getattr(resp, "content", resp)))
         prices_ok, unbacked = verify_no_unbacked_prices(
             candidate, [], session_authorized_prices=session_prices
@@ -471,9 +543,26 @@ class FollowUpService:
                 llm.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=retry_prompt)]),
                 timeout=self._llm_timeout_seconds,
             )
+            _add_usage(retry_resp)
             candidate = sanitize_whatsapp_formatting(_extract_llm_text(getattr(retry_resp, "content", retry_resp)))
             prices_ok, _ = verify_no_unbacked_prices(
                 candidate, [], session_authorized_prices=session_prices
+            )
+
+        if tenant_id and self._usage_tracker is not None and llm_calls > 0:
+            model_name = str(getattr(llm, "model_name", None) or getattr(llm, "model", None) or "unknown")
+            await self._usage_tracker.record(
+                tenant_id,
+                model=model_name,
+                input_tokens=acc["input_tokens"],
+                cached_tokens=acc["cached_tokens"],
+                output_tokens=acc["output_tokens"],
+                reasoning_tokens=acc["reasoning_tokens"],
+                total_tokens=acc["total_tokens"],
+                turns=0,
+                llm_calls=llm_calls,
+                followup_calls=1,
+                at=self._clock(),
             )
         return candidate if (candidate and prices_ok) else None
 
@@ -588,7 +677,11 @@ class FollowUpService:
                 continue
             try:
                 candidate = await self._invoke_contextual_model(
-                    model_candidate, sys_prompt, user_prompt, session_prices
+                    model_candidate,
+                    sys_prompt,
+                    user_prompt,
+                    session_prices,
+                    tenant_id=lead.tenant_id,
                 )
                 if candidate:
                     return candidate, "llm_contextual"

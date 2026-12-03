@@ -1488,6 +1488,7 @@ def extract_spoken_name(user_text: str, *, asked_for_name: bool = False) -> str 
 # --------------------------------------------------------------------------- #
 SUPPORTED_LLM_MODELS: tuple[str, ...] = (
     "default",
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-2.5-pro",
     "gemini-3-pro",

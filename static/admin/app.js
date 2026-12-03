@@ -86,27 +86,29 @@
   ];
   const LLM_MODELS = [
     "default",
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-2.5-pro",
     "gemini-3-pro",
     "gemini-4-hydrogen",
     "gemini-4-argon",
-    "gpt-6.2-astra",
-    "gpt-6.2-sol",
-    "gpt-6.1-terra",
     "gpt-6-luna",
+    "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
   ];
   const LLM_MODEL_OPTIONS = [
     ["default", "Padrão do Sistema (Global)"],
-    ["gemini-3.8-flash", "gemini-3.8-flash (Ultra Rápido & Econômico)"],
-    ["gemini-2.5-pro", "gemini-2.5-pro (Raciocínio Avançado & Vendas de Alto Ticket)"],
-    ["gemini-3-pro", "gemini-3-pro (Negociação Complexa)"],
-    ["gemini-4-hydrogen", "gemini-4-hydrogen (Rápido & Agêntico)"],
-    ["gemini-4-argon", "gemini-4-argon (Máxima Conversão)"],
-    ["gpt-6.2-astra", "GPT-6.2 Astra (OpenAI — Máxima Capacidade)"],
-    ["gpt-6.2-sol", "GPT-6.2 Sol (OpenAI — Agentes em Escala)"],
-    ["gpt-6.1-terra", "GPT-6.1 Terra (OpenAI — Rápido, Visão & Escrita Natural)"],
-    ["gpt-6-luna", "GPT-6 Luna (OpenAI — Ultra Eficiente / Alto Volume)"],
+    ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite (Econômico — Melhor Custo-Benefício Gemini)"],
+    ["gemini-3.8-flash", "gemini-3.8-flash (Rápido & Equilibrado · Custo Moderado)"],
+    ["gemini-2.5-pro", "gemini-2.5-pro (Raciocínio Avançado · Alto Ticket)"],
+    ["gemini-3-pro", "gemini-3-pro (Negociação Complexa · Premium)"],
+    ["gemini-4-hydrogen", "gemini-4-hydrogen (Rápido & Agêntico · Intermediário)"],
+    ["gemini-4-argon", "gemini-4-argon (Máxima Conversão · Premium)"],
+    ["gpt-6-luna", "GPT-6 Luna (OpenAI — Ultra Econômico / Alto Volume)"],
+    ["gpt-6.1-terra", "GPT-6.1 Terra (OpenAI — Rápido, Visão & Escrita Natural · Intermediário)"],
+    ["gpt-6.2-sol", "GPT-6.2 Sol (OpenAI — Agentes em Escala · Intermediário/Pro)"],
+    ["gpt-6.2-astra", "GPT-6.2 Astra (OpenAI — Máxima Capacidade · Premium)"],
   ];
   const SALES_INTENSITY_OPTIONS = [
     ["", "Automático do segmento (Recomendado)"],
@@ -960,16 +962,35 @@
         : jev?.source === "safety_floor"
           ? "Safety Floor 0ms"
           : "Fallback Determinístico";
+      const tu = t.token_usage;
+      const fmtInt = (n) => Number(n || 0).toLocaleString("pt-BR");
+      const fmtBrl = (v, dec = 4) => `R$ ${Number(v || 0).toLocaleString("pt-BR", { minimumFractionDigits: dec, maximumFractionDigits: dec })}`;
+      const cachePct = tu && tu.input_tokens > 0 ? Math.round((tu.cached_tokens / tu.input_tokens) * 100) : 0;
+      const usageStrip = tu ? `
+      <div class="notice notice-ok" style="margin-top:8px">
+        ${ico("activity")}
+        <div>
+          <strong>Consumo de Tokens &amp; Custo Estimado do Turno</strong>
+          <span class="muted">(${esc(tu.llm_calls || 0)} chamada(s) · <code class="mono">${esc(tu.model || "—")}</code>)</span>
+          <div class="chips" style="margin-top:6px">
+            <span class="chip">Input: <strong class="mono">${fmtInt(tu.input_tokens)}</strong></span>
+            <span class="chip ${tu.cached_tokens > 0 ? "chip-ok" : ""}">Cache: <strong class="mono">${fmtInt(tu.cached_tokens)}</strong>${tu.input_tokens > 0 ? ` (${cachePct}%)` : ""}</span>
+            <span class="chip">Output/Thinking: <strong class="mono">${fmtInt(tu.output_tokens)}</strong>${tu.reasoning_tokens > 0 ? ` <small>(${fmtInt(tu.reasoning_tokens)} thinking)</small>` : ""}</span>
+            <span class="chip chip-info">Custo est.: <strong class="mono">${fmtBrl(tu.estimated_cost_brl, 4)}</strong> <small class="muted">(US$ ${Number(tu.estimated_cost_usd || 0).toFixed(5)})</small></span>
+          </div>
+        </div>
+      </div>` : "";
       $("#xray").innerHTML = `
       <div class="kv">
         <div><small>Turn ID</small><strong class="mono">${esc(t.turn_id)}</strong></div>
         <div><small>Latência total</small><strong>${esc(t.latency_ms)} ms</strong></div>
-        <div><small>Motor</small><strong>${t.engine === "gemini" ? "Gemini" : "Determinístico"}</strong></div>
+        <div><small>Motor</small><strong>${t.engine === "gemini" ? "LLM Real" : "Determinístico"}</strong></div>
         <div><small>Modelo aplicado</small><strong class="mono">${esc(t.llm_model || t.lead?.attributes?.llm_model || "—")}</strong></div>
         <div><small>Estágio LangGraph</small><strong>${esc(t.stage)}</strong></div>
         <div><small>Intenção (JEV)</small><strong>${esc(t.intent)}</strong></div>
         <div><small>Lote agrupado</small><strong>${esc(t.batch_size)} msg → 1 turno</strong></div>
       </div>
+      ${usageStrip}
       ${t.handoff_reason ? `<div class="notice notice-warn">${ico("handshake")}Handoff: <strong>${esc(t.handoff_reason)}</strong> — IA pausada para este contato (nota de CRM não é enviada no Playground).</div>` : ""}
       ${jev ? `<div class="notice notice-info">${ico("cpu")}<div>
         <strong>JEV (${esc(jevSourceLabel)}):</strong> ${esc(jev.summary || "")} <span class="muted">(confiança ${esc(Math.round((jev.confidence ?? 0) * 100))}%)</span>
@@ -998,16 +1019,18 @@
         S.routeTenantId = prevId;
         return;
       }
-      const [r, prRes, fuRes] = await Promise.all([
+      const [r, prRes, fuRes, usageRes] = await Promise.all([
         api("GET", `/api/admin/tenants/${encodeURIComponent(id)}`),
         api("GET", `/api/admin/tenants/${encodeURIComponent(id)}/prompt`),
         api("GET", `/api/admin/tenants/${encodeURIComponent(id)}/followup/board`),
+        api("GET", `/api/admin/tenants/${encodeURIComponent(id)}/usage`),
       ]);
       if (!r.ok) { toast("err", "Falha ao carregar cliente", r.error, r.ms); return; }
       S.tenant = r.data;
       S.draft = clone(r.data);
       S.promptState = prRes.ok ? prRes.data : null;
       S.fuBoard = fuRes.ok ? fuRes.data : null;
+      S.tenantUsage = usageRes.ok ? usageRes.data : null;
       S.routeTenantId = id;
       if (section) S.activeSection = section;
       S.showServiceDelivery = false;
@@ -1777,6 +1800,25 @@
         const isServiceSegment = SERVICE_ONLY_SEGMENTS.has(t.segment) && zones.length === 0;
         const showDeliverySec = !isServiceSegment || S.showServiceDelivery || S.activeSection === "delivery";
         const fuSum = S.fuBoard?.summary || { total_leads: 0, waiting_count: 0, replied_count: 0, paused_count: 0 };
+        const usageMonth = S.tenantUsage?.month || {
+          turns: 0, llm_calls: 0, followup_calls: 0, input_tokens: 0, cached_tokens: 0,
+          output_tokens: 0, total_tokens: 0, estimated_cost_usd: 0, estimated_cost_brl: 0, by_model: {},
+        };
+        const usageToday = S.tenantUsage?.today || { turns: 0, estimated_cost_brl: 0, total_tokens: 0 };
+        const monthLimit = t.monthly_turn_limit || planSpec.monthly_turn_limit || 2500;
+        const monthCachePct = usageMonth.input_tokens > 0
+          ? Math.round((usageMonth.cached_tokens / usageMonth.input_tokens) * 100)
+          : 0;
+        const fmtTok = (n) => {
+          const num = Number(n || 0);
+          if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2).replace(".", ",")}M`;
+          if (num >= 1_000) return `${(num / 1_000).toFixed(1).replace(".", ",")}k`;
+          return num.toLocaleString("pt-BR");
+        };
+        const fmtReais = (v) => `R$ ${Number(v || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+        const modelUsageChips = Object.entries(usageMonth.by_model || {}).map(([mName, mData]) =>
+          `<span class="chip mono">${esc(mName)}: ${fmtTok(mData.total_tokens)} tok · ${fmtReais(mData.estimated_cost_brl)}</span>`
+        ).join("");
         const effModel = t.llm_model === "default"
           ? `${S.overview?.gemini_model || "gemini-3.8-flash"} (global)`
           : (t.llm_model || S.overview?.gemini_model || "gemini-3.8-flash");
@@ -1800,6 +1842,11 @@
             <div class="overview-tile-sub">CRM: <strong>${esc(t.crm_provider)}</strong> · Modelo: <code>${esc(effModel)}</code></div>
           </div>
           <div class="overview-tile">
+            <div class="overview-tile-head"><span>Uso Mensal &amp; Custo Estimado IA (R$)</span>${ico("activity")}</div>
+            <div class="overview-tile-val">${Number(usageMonth.turns || 0).toLocaleString("pt-BR")} / ${Number(monthLimit).toLocaleString("pt-BR")} turnos · <strong>${fmtReais(usageMonth.estimated_cost_brl)}</strong></div>
+            <div class="overview-tile-sub">Tokens mês: <strong>${fmtTok(usageMonth.total_tokens)}</strong> (In ${fmtTok(usageMonth.input_tokens)} · Cache ${monthCachePct}% · Out ${fmtTok(usageMonth.output_tokens)}) · Hoje: ${Number(usageToday.turns || 0)} turnos (${fmtReais(usageToday.estimated_cost_brl)})</div>
+          </div>
+          <div class="overview-tile">
             <div class="overview-tile-head"><span>Arquitetura de Prompt</span>${ico("file-text")}</div>
             <div class="overview-tile-val">${l3Len > 0 ? `${l3Len.toLocaleString("pt-BR")} car. específicos` : "Apenas Playbook"}</div>
             <div class="overview-tile-sub">Camada 2: <strong>${l2Custom ? "Personalizada" : "Padrão do nicho"}</strong> · <a href="#prompt" data-scroll-to="tn-sec-prompt" data-section-slug="prompt">Editar prompt</a></div>
@@ -1815,6 +1862,7 @@
             <div class="overview-tile-sub">${isServiceSegment ? "Serviços clínicos/consultivos (sem frete físico)" : `${zones.length} zona(s) de entrega`} · <a href="#catalog" data-scroll-to="tn-sec-catalogo" data-section-slug="catalog">Ver catálogo</a></div>
           </div>
         </div>
+        ${modelUsageChips ? `<div class="chips" style="margin-top:10px"><span class="muted small">Quebra por modelo (${esc(usageMonth.period || "mês atual")}):</span>${modelUsageChips}</div>` : ""}
       </article>`;
 
         const navItems = [

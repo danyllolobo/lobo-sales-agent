@@ -21,6 +21,7 @@ ENV_FILE = PROJECT_ROOT / ".env"
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 RedisBackend = Literal["auto", "redis", "fake"]
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 
 
 def _normalize_url(value: str | None, *, schemes: tuple[str, ...]) -> str | None:
@@ -50,11 +51,16 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     log_level: LogLevel = "INFO"
 
-    # --- LLMs ---
+    # --- LLMs & Otimização de Tokens / Custos ---
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.8-flash"
     gemini_transcribe_model: str = "gemini-3.8-flash"
     openai_api_key: SecretStr | None = None
+    llm_thinking_level: ThinkingLevel = "low"
+    llm_max_output_tokens: int = Field(default=1024, ge=256, le=8192)
+    llm_history_window: int = Field(default=14, ge=6, le=40)
+    followup_llm_model: str | None = None
+    usd_to_brl_rate: float = Field(default=5.80, gt=0.0)
 
     # --- JEV / TypeSafe (System One) ---
     typesafe_api_key: SecretStr | None = None
@@ -127,6 +133,7 @@ class Settings(BaseSettings):
         "astracalls_session_id",
         "astracalls_client_id",
         "ghl_vizzu_location_id",
+        "followup_llm_model",
         mode="before",
     )
     @classmethod

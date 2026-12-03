@@ -103,6 +103,7 @@ class AgentState(TypedDict, total=False):
     reply_text: str | None
     outgoing_message: OutgoingMessage | None
     outgoing_media_plan: Any | None
+    token_usage: dict[str, Any] | None
 
 
 class TurnResult(_PhoneMaskedModel):
@@ -131,6 +132,7 @@ class TurnResult(_PhoneMaskedModel):
     reply_text: str | None = None
     outgoing_message: OutgoingMessage | None = None
     outgoing_media_plan: Any | None = None
+    token_usage: dict[str, Any] | None = None
     lead: LeadProfile
     latency_ms: float = 0.0
 

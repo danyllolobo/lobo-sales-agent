@@ -1573,8 +1573,33 @@ def openai_supports_custom_temperature(model_name: str) -> bool:
     return not low.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
-def create_openai_chat_model(settings: Settings | None, model_name: str) -> BaseChatModel:
-    """Instancia `ChatOpenAI` respeitando as restrições de temperatura dos modelos GPT-6+."""
+def is_gemini_thinking_model(model_name: str) -> bool:
+    """Modelos Gemini 3+ e 4 suportam controle explícito de `thinking_level`."""
+    low = (model_name or "").strip().lower().removeprefix("models/")
+    return low.startswith(("gemini-3", "gemini-4"))
+
+
+def _resolve_openai_reasoning_effort(model_name: str, level: str | None) -> str | None:
+    """Mapeia `minimal`/`low`/`medium`/`high` para o valor aceito pela API OpenAI em modelos GPT-6+."""
+    low_model = (model_name or "").strip().lower()
+    if not low_model.startswith("gpt-6"):
+        return None
+    norm = (level or "low").strip().lower()
+    if norm in ("minimal", "none"):
+        return "none"
+    if norm in ("low", "medium", "high", "xhigh"):
+        return norm
+    return "low"
+
+
+def create_openai_chat_model(
+    settings: Settings | None,
+    model_name: str,
+    *,
+    reasoning_effort_override: str | None = None,
+    max_output_tokens_override: int | None = None,
+) -> BaseChatModel:
+    """Instancia `ChatOpenAI` com controle de reasoning_effort e max_completion_tokens seguro."""
     try:
         from langchain_openai import ChatOpenAI  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -1588,13 +1613,95 @@ def create_openai_chat_model(settings: Settings | None, model_name: str) -> Base
     )
     if not api_key:
         raise ValueError(f"OPENAI_API_KEY não configurada para usar o modelo '{model_name}'.")
-    kwargs: dict[str, Any] = {"model": model_name, "api_key": api_key}
+
+    max_out = max_output_tokens_override or (settings.llm_max_output_tokens if settings is not None else 1024)
+    base_kwargs: dict[str, Any] = {"model": model_name, "api_key": api_key}
     if openai_supports_custom_temperature(model_name):
-        kwargs["temperature"] = 0.2
-    return ChatOpenAI(**kwargs)
+        base_kwargs["temperature"] = 0.2
+
+    opt_kwargs: dict[str, Any] = dict(base_kwargs)
+    model_fields = getattr(ChatOpenAI, "model_fields", {}) or {}
+    # Em GPT-5+/6+ e o-series, usar max_completion_tokens (alias suportado pelo langchain-openai moderno)
+    if not openai_supports_custom_temperature(model_name):
+        opt_kwargs["max_completion_tokens"] = max_out
+    else:
+        opt_kwargs["max_tokens"] = max_out
+
+    raw_effort = reasoning_effort_override or (settings.llm_thinking_level if settings is not None else "low")
+    effort = _resolve_openai_reasoning_effort(model_name, raw_effort)
+    if effort is not None and "reasoning_effort" in model_fields:
+        opt_kwargs["reasoning_effort"] = effort
+
+    try:
+        return ChatOpenAI(**opt_kwargs)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "Fallback seguro ao instanciar ChatOpenAI(%s) sem parâmetros avançados (%s)",
+            model_name,
+            type(exc).__name__,
+        )
+        fallback_kwargs = dict(base_kwargs)
+        if "max_tokens" in model_fields:
+            fallback_kwargs["max_tokens"] = max_out
+        try:
+            return ChatOpenAI(**fallback_kwargs)
+        except (TypeError, ValueError):
+            return ChatOpenAI(**base_kwargs)
 
 
-def create_gemini_chat_model(settings: Settings, model_name: str | None = None) -> BaseChatModel:
+def _instantiate_gemini_chat(
+    *,
+    model_name: str,
+    api_key: Any,
+    temperature: float | None,
+    max_output_tokens: int,
+    thinking_level: str | None,
+) -> BaseChatModel:
+    """Instancia `ChatGoogleGenerativeAI` aplicando `max_output_tokens` e `thinking_level` com fallback seguro."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    low_model = model_name.strip().lower().removeprefix("models/")
+    base_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "google_api_key": api_key,
+        "max_output_tokens": max_output_tokens,
+    }
+    # gemini-3.5-flash-lite usa sampling fixo; omitir temperature evita UserWarning no SDK
+    if temperature is not None and low_model != "gemini-3.5-flash-lite":
+        base_kwargs["temperature"] = temperature
+
+    if not thinking_level or not is_gemini_thinking_model(model_name):
+        return ChatGoogleGenerativeAI(**base_kwargs)
+
+    fields = getattr(ChatGoogleGenerativeAI, "model_fields", {}) or {}
+    candidates: list[dict[str, Any]] = []
+    if "thinking_level" in fields:
+        candidates.append({**base_kwargs, "thinking_level": thinking_level})
+    if "thinking_config" in fields:
+        candidates.append({**base_kwargs, "thinking_config": {"thinking_level": thinking_level}})
+    if not candidates:
+        candidates.append({**base_kwargs, "model_kwargs": {"thinking_config": {"thinking_level": thinking_level}}})
+
+    for kw in candidates:
+        try:
+            return ChatGoogleGenerativeAI(**kw)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Parâmetro thinking_level='%s' rejeitado pelo SDK Gemini em '%s' (%s); tentando fallback.",
+                thinking_level,
+                model_name,
+                type(exc).__name__,
+            )
+    return ChatGoogleGenerativeAI(**base_kwargs)
+
+
+def create_gemini_chat_model(
+    settings: Settings,
+    model_name: str | None = None,
+    *,
+    thinking_level_override: str | None = None,
+    max_output_tokens_override: int | None = None,
+) -> BaseChatModel:
     """Instancia o LLM configurado (`ChatOpenAI` para modelos GPT/o-series ou `ChatGoogleGenerativeAI` para Gemini);
     caso não haja chave configurada, retorna `DeterministicSalesChatModel` com o `model_name` selecionado."""
     candidate = (model_name or "").strip()
@@ -1603,15 +1710,27 @@ def create_gemini_chat_model(settings: Settings, model_name: str | None = None) 
     selected_model = candidate.removeprefix("models/")
     if is_openai_model(selected_model):
         if settings.openai_enabled:
-            return create_openai_chat_model(settings, selected_model)
+            return create_openai_chat_model(
+                settings,
+                selected_model,
+                reasoning_effort_override=thinking_level_override,
+                max_output_tokens_override=max_output_tokens_override,
+            )
         return DeterministicSalesChatModel(model_name=selected_model)
     if settings.gemini_enabled and settings.google_api_key is not None:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-
-        return ChatGoogleGenerativeAI(
-            model=selected_model,
-            google_api_key=settings.google_api_key.get_secret_value(),
+        max_out = max_output_tokens_override or settings.llm_max_output_tokens
+        if thinking_level_override:
+            eff_thinking = thinking_level_override
+        elif selected_model.lower() == "gemini-3.5-flash-lite" and settings.llm_thinking_level in ("minimal", "low"):
+            eff_thinking = "minimal"
+        else:
+            eff_thinking = settings.llm_thinking_level
+        return _instantiate_gemini_chat(
+            model_name=selected_model,
+            api_key=settings.google_api_key.get_secret_value(),
             temperature=0.2,
+            max_output_tokens=max_out,
+            thinking_level=eff_thinking,
         )
     return DeterministicSalesChatModel(model_name=selected_model)
 
@@ -1631,6 +1750,51 @@ def _extract_ai_text(content: Any) -> str:
                 chunks.append(str(part.get("text", "")))
         return "\n".join(chunks).strip()
     return str(content or "").strip()
+
+
+def _trim_history_window(messages: list[BaseMessage], max_messages: int) -> list[BaseMessage]:
+    """Recorta o histórico enviado ao LLM às últimas `max_messages` mensagens sem deixar `ToolMessage` órfão."""
+    non_system = [m for m in messages if not isinstance(m, SystemMessage)]
+    limit = max(1, int(max_messages or 14))
+    if len(non_system) <= limit:
+        trimmed = non_system
+    else:
+        trimmed = non_system[-limit:]
+    # Remove ToolMessages órfãos no início (cujo AIMessage com tool_calls ficou fora da janela)
+    while trimmed and isinstance(trimmed[0], ToolMessage):
+        trimmed = trimmed[1:]
+    # Se o primeiro item restante for um AIMessage só de tool_calls sem ToolMessage logo após, remove-o
+    while (
+        trimmed
+        and isinstance(trimmed[0], AIMessage)
+        and getattr(trimmed[0], "tool_calls", None)
+        and (len(trimmed) < 2 or not isinstance(trimmed[1], ToolMessage))
+    ):
+        trimmed = trimmed[1:]
+    return trimmed
+
+
+def _compact_tool_payload(payload: Any) -> Any:
+    """Remove chaves com valor `None`, strings vazias `""` ou listas/dicts vazios antes de serializar ToolMessage."""
+    if isinstance(payload, dict):
+        compacted: dict[str, Any] = {}
+        for k, v in payload.items():
+            if v is None or v == "" or v == []:
+                continue
+            cleaned = _compact_tool_payload(v)
+            if cleaned is None or cleaned == "" or cleaned == [] or cleaned == {}:
+                continue
+            compacted[k] = cleaned
+        return compacted
+    if isinstance(payload, list):
+        items = []
+        for entry in payload:
+            cleaned = _compact_tool_payload(entry)
+            if cleaned is None or cleaned == "" or cleaned == [] or cleaned == {}:
+                continue
+            items.append(cleaned)
+        return items
+    return payload
 
 
 _SCHEDULING_SIGNAL_KEYWORDS: tuple[str, ...] = (
@@ -1787,13 +1951,17 @@ class AgentNodes:
         if self._settings is not None and self._settings.gemini_enabled and self._settings.google_api_key is not None:
             return create_gemini_chat_model(self._settings, model_name=model_name)
 
-        from langchain_google_genai import ChatGoogleGenerativeAI
-
         temp = getattr(base, "temperature", None)
-        return ChatGoogleGenerativeAI(
-            model=model_name,
-            google_api_key=getattr(base, "google_api_key", None),
+        max_out = self._settings.llm_max_output_tokens if self._settings is not None else 1024
+        thinking = self._settings.llm_thinking_level if self._settings is not None else "low"
+        if model_name.strip().lower() == "gemini-3.5-flash-lite" and thinking in ("minimal", "low"):
+            thinking = "minimal"
+        return _instantiate_gemini_chat(
+            model_name=model_name,
+            api_key=getattr(base, "google_api_key", None),
             temperature=0.2 if temp is None else temp,
+            max_output_tokens=max_out,
+            thinking_level=thinking,
         )
 
     def _resolve_effective_llm(self, tenant: TenantData) -> tuple[BaseChatModel, str]:
@@ -2105,11 +2273,43 @@ class AgentNodes:
             if user_text:
                 history.append(HumanMessage(content=user_text))
 
+        history_window = self._settings.llm_history_window if self._settings is not None else 14
         working_messages: list[BaseMessage] = [
             SystemMessage(content=system_prompt),
-            *[m for m in history if not isinstance(m, SystemMessage)],
+            *_trim_history_window(history, history_window),
         ]
         new_messages: list[BaseMessage] = []
+
+        from src.core.usage import build_turn_usage_summary, extract_llm_usage
+
+        usd_to_brl = self._settings.usd_to_brl_rate if self._settings is not None else 5.80
+        usage_acc = {
+            "llm_calls": 0,
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+        }
+
+        def _record_ai_usage(resp_msg: Any) -> None:
+            usage_acc["llm_calls"] += 1
+            delta = extract_llm_usage(resp_msg)
+            for k in ("input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
+                usage_acc[k] += delta[k]
+
+        def _build_usage() -> dict[str, Any]:
+            model_key = "deterministic" if isinstance(effective_llm, DeterministicSalesChatModel) else active_model_name
+            return build_turn_usage_summary(
+                model=model_key,
+                llm_calls=usage_acc["llm_calls"],
+                input_tokens=usage_acc["input_tokens"],
+                cached_tokens=usage_acc["cached_tokens"],
+                output_tokens=usage_acc["output_tokens"],
+                reasoning_tokens=usage_acc["reasoning_tokens"],
+                total_tokens=usage_acc["total_tokens"],
+                usd_to_brl_rate=usd_to_brl,
+            )
 
         logger.info("Turno comercial tenant=%s stage=%s model=%s", tenant_id, stage.value, active_model_name)
         model_with_tools = effective_llm.bind_tools(bound_tools)
@@ -2120,6 +2320,7 @@ class AgentNodes:
             while iterations < MAX_TOOL_ITERATIONS:
                 iterations += 1
                 ai_response = await model_with_tools.ainvoke(working_messages)
+                _record_ai_usage(ai_response)
                 if not isinstance(ai_response, AIMessage):
                     ai_response = AIMessage(content=_extract_ai_text( getattr(ai_response, "content", ai_response) ))
 
@@ -2149,8 +2350,9 @@ class AgentNodes:
                             recorded_results.append(err_result)
                             payload = err_result.to_llm_payload()
 
+                    compact_payload = _compact_tool_payload(payload)
                     tool_msg = ToolMessage(
-                        content=json.dumps(payload, ensure_ascii=False),
+                        content=json.dumps(compact_payload, ensure_ascii=False),
                         tool_call_id=tc_id,
                         name=tc_name,
                     )
@@ -2173,6 +2375,7 @@ class AgentNodes:
                 "handoff_summary": f"Falha técnica ao consultar LLM ({type(exc).__name__}). Última mensagem: {user_text[:300]}",
                 "handoff_suggested_action": "Retomar atendimento humano imediatamente.",
                 "reply_text": None,
+                "token_usage": _build_usage(),
             }
 
         # Qualificação automática do lead quando catálogo/preço foi consultado com sucesso
@@ -2223,6 +2426,7 @@ class AgentNodes:
                 "handoff_reason": handoff_tool_result.reason or HandoffReason.OTHER.value,
                 "handoff_completed": True,
                 "reply_text": final_ai_text or cust_msg,
+                "token_usage": _build_usage(),
             }
 
         # Verifica se alguma ferramenta exigiu humano (`requires_human=True`) e o LLM não transferiu
@@ -2243,6 +2447,7 @@ class AgentNodes:
                 ),
                 "handoff_suggested_action": "Confirmar informação/preço e responder ao cliente.",
                 "reply_text": None,
+                "token_usage": _build_usage(),
             }
 
         # Guardrail Pós-LLM: bloqueia qualquer preço (`R$ ...`) que não tenha saído das tools!
@@ -2314,6 +2519,7 @@ class AgentNodes:
                     retry_resp = await effective_llm.ainvoke(
                         [*working_messages, HumanMessage(content=correction_instruction)]
                     )
+                    _record_ai_usage(retry_resp)
                     retry_text = sanitize_whatsapp_formatting(
                         _extract_ai_text(getattr(retry_resp, "content", retry_resp))
                     )
@@ -2352,6 +2558,7 @@ class AgentNodes:
                 ),
                 "handoff_suggested_action": "Informar o orçamento oficial validado ao cliente.",
                 "reply_text": None,
+                "token_usage": _build_usage(),
             }
 
         # Contabiliza pergunta pelo nome (Fluxo Nome Primeiro / Anti-Perseguição)
@@ -2403,6 +2610,7 @@ class AgentNodes:
             "human_handoff_requested": False,
             "reply_text": final_ai_text,
             "outgoing_media_plan": media_plan,
+            "token_usage": _build_usage(),
         }
 
     # -------------------------------------------------------------- Nó 3: Handoff Humano

@@ -556,6 +556,24 @@ async def catalog_media_delete(
     return {"deleted": True, "file_removed": deleted_file, "item_id": item_id, "url": clean_url}
 
 
+@router.get("/tenants/{tenant_id}/usage")
+async def tenant_usage(request: Request, tenant_id: TenantId) -> dict[str, Any]:
+    """Retorna consumo real de tokens (mês e dia atual), quebra por modelo e custo estimado em USD e BRL."""
+    t = _tenant_or_404(request, tenant_id)
+    st = _state(request)
+    tracker = getattr(st, "usage_tracker", None)
+    if tracker is None:
+        from src.core.usage import UsageTracker
+
+        tracker = UsageTracker(getattr(st, "redis", None))
+    data = await tracker.get_tenant_usage(
+        tenant_id,
+        usd_to_brl_rate=st.settings.usd_to_brl_rate,
+    )
+    data["monthly_turn_limit"] = t.tenant.monthly_turn_limit
+    return data
+
+
 @router.get("/tenants/{tenant_id}/crm/kanban/discover")
 async def crm_kanban_discover(
     request: Request,

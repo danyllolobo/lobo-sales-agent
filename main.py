@@ -48,6 +48,7 @@ from src.core.exceptions import (
 )
 from src.core.sandbox import RESET_CONFIRMATION_TEXT, SandboxAction, SandboxGuard
 from src.core.schemas import IncomingMessage, MessageBatch, OutgoingMessage, Provider, TenantId, mask_phone, utcnow
+from src.core.usage import UsageTracker
 from src.crm import CRMConnector, create_crm
 from src.gateways import WhatsAppGateway, create_gateway
 from src.tools.calendar import CalendarService
@@ -198,6 +199,8 @@ def create_app(
         )
         app.state.buffer = buffer
         app.state.handoff = handoff
+        usage_tracker = UsageTracker(redis)
+        app.state.usage_tracker = usage_tracker
         app.state.agent = SalesAgentRunner(
             store=store,
             catalog=catalog,
@@ -214,6 +217,7 @@ def create_app(
             check_crm_human_active=True,
             sandbox=sandbox,
             http_client=app.state.http_client,
+            usage_tracker=usage_tracker,
         )
         app.state.control = ConversationControl(
             store=store,
@@ -224,7 +228,14 @@ def create_app(
             crm_resolver=crm_resolver,
             pause_hours=settings.ai_pause_hours,
         )
-        app.state.playground = Playground(store=store, settings=settings, redis=redis, injected_llm=llm, geo=geo)
+        app.state.playground = Playground(
+            store=store,
+            settings=settings,
+            redis=redis,
+            injected_llm=llm,
+            geo=geo,
+            usage_tracker=usage_tracker,
+        )
         app.state.followup = FollowUpService(
             store=store,
             conversation_store=conv_store,
@@ -234,6 +245,7 @@ def create_app(
             buffer=buffer,
             llm=llm,
             settings=settings,
+            usage_tracker=usage_tracker,
         )
         app.state.followup_scheduler = FollowUpScheduler(
             app.state.followup,

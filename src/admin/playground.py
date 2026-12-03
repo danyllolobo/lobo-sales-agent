@@ -22,6 +22,7 @@ from src.agent.nodes import DeterministicSalesChatModel, create_gemini_chat_mode
 from src.agent.state import TurnResult
 from src.config import Settings
 from src.core.schemas import IncomingMessage, MessageBatch, MessageType, Provider, normalize_phone, utcnow
+from src.core.usage import UsageTracker
 from src.tools.calendar import CalendarService
 from src.tools.catalog import CatalogService
 from src.tools.geo import GeoLookup
@@ -46,10 +47,12 @@ class Playground:
         redis: aioredis.Redis | None,
         injected_llm: BaseChatModel | None = None,
         geo: GeoLookup | None = None,
+        usage_tracker: UsageTracker | None = None,
     ) -> None:
         self._store = store
         self._settings = settings
         self._injected_llm = injected_llm
+        self._usage_tracker = usage_tracker
         self.pause = AIPauseRegistry(redis, prefix="lobo:pg:pause") if redis is not None else None
         self.conversations = LeadConversationStore(redis, prefix="lobo:pg:conv", ttl_seconds=24 * 3600)
         self._catalog = CatalogService(store, geo=geo)
@@ -59,15 +62,15 @@ class Playground:
 
     @property
     def gemini_available(self) -> bool:
-        return self._injected_llm is not None or self._settings.gemini_enabled
+        return self._injected_llm is not None or self._settings.gemini_enabled or self._settings.openai_enabled
 
     def _llm_for(self, engine: Engine) -> BaseChatModel:
         if engine == "deterministic":
             return DeterministicSalesChatModel()
         if self._injected_llm is not None:
             return self._injected_llm
-        if not self._settings.gemini_enabled:
-            raise PlaygroundUnavailable("GOOGLE_API_KEY não configurada — use o Motor Determinístico.")
+        if not (self._settings.gemini_enabled or self._settings.openai_enabled):
+            raise PlaygroundUnavailable("GOOGLE_API_KEY/OPENAI_API_KEY não configurada — use o Motor Determinístico.")
         return create_gemini_chat_model(self._settings)
 
     def runner(self, engine: Engine) -> SalesAgentRunner:
@@ -81,6 +84,7 @@ class Playground:
                 conversation_store=self.conversations,
                 llm=self._llm_for(engine),
                 settings=self._settings,
+                usage_tracker=self._usage_tracker,
             )
         return self._runners[engine]
 
@@ -171,6 +175,7 @@ def turn_payload(turn: TurnResult, *, engine: str, batch_size: int) -> dict[str,
         "handoff_reason": turn.handoff_reason,
         "reply_text": turn.reply_text,
         "media_plan": turn.outgoing_media_plan.model_dump(mode="json") if turn.outgoing_media_plan else None,
+        "token_usage": turn.token_usage,
         "tools": tools,
         "lead": {
             "name": lead.name,
